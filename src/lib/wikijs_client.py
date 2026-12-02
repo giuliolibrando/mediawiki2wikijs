@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from urllib.parse import quote
 
 from .auth_manager import WikiJsAuthManager
 from .logger import setup_logger
@@ -403,6 +404,17 @@ class BaseWikiJsClient:
 
     # ------------------------------------------------------- common contract
 
+    @property
+    def target_key(self) -> str:
+        """Stable name of the wiki this client writes to.
+
+        The manifest records what each target was last given under this key,
+        so that one export imported into several wikis tracks each of them
+        separately. Call it after ``connect()``: a Wiki.js 3 site is only
+        known once the site has been resolved.
+        """
+        return f"{self.api_version}:{self.url.rstrip('/')}"
+
     def connect(self) -> Dict[str, Any]:
         """Verify connectivity and resolve server-side defaults."""
         raise NotImplementedError
@@ -757,102 +769,136 @@ class WikiJsClientV3(BaseWikiJsClient):
 
     # ------------------------------------------------------------- discovery
 
+    @property
+    def target_key(self) -> str:
+        """The site, not the server: one Wiki.js 3 server hosts several."""
+        return f"3:site:{self.site_id}" if self.site_id else f"3:{self.url.rstrip('/')}"
+
     def connect(self) -> Dict[str, Any]:
-        """Verify the credential and resolve the target site UUID."""
-        try:
-            sites = self.list_sites()
-        except WikiJsAuthError as exc:
-            # Listing the sites is an administrative route, closed to a personal
-            # access token - which is the credential that can actually write. So
-            # the usual case is that the site cannot be looked up and must have
-            # been configured; verify that one instead of failing here.
-            if V3_NEEDS_API_KEY not in str(exc):
-                raise
-            if not self.site_id:
-                raise WikiJsError(
-                    "This credential is a personal access token, which cannot list "
-                    "the sites of the server, so the destination site cannot be "
-                    "discovered. Set WIKIJS_SITE_ID (or pass --site-id) to the site "
-                    "to import into. Its id is in the Wiki.js admin area under "
-                    "Sites, or run --list-sites with an API key."
-                ) from exc
-            return self._connect_to_configured_site()
+        """Verify the credential and resolve the target site.
 
-        if not sites:
-            raise WikiJsError("Wiki.js 3 reported no sites; cannot determine the target site.")
+        The site is looked up by id or hostname through a route a personal
+        access token may use. Listing every site is administrative and closed
+        to a token, so it is only the last resort - and the one case that
+        needs it, "no site was named and the URL's own hostname is not a
+        site", is also the one where guessing is worst.
+        """
+        named_id, named_hostname = self.site_id, self.site_hostname
+        wanted = named_id or named_hostname or self._url_host()
 
-        def known_sites() -> str:
-            return ', '.join(f"{s.get('hostname')} [{s.get('id')}]" for s in sites)
+        # A hostname the user typed has to be the hostname that comes back:
+        # an unknown one is answered with the server's catch-all site, not a
+        # 404, so a typo would import into whichever wiki answers for '*'.
+        site = self._fetch_site(
+            wanted,
+            strict_hostname=bool(named_hostname and not named_id),
+        )
+        if site is None and not (named_id or named_hostname):
+            # Nothing was named and the URL's hostname is not a site of its
+            # own - a single-site server reached by an alias, say. Fall back
+            # to the listing, which an API key can still do.
+            site = self._only_or_first_site()
 
-        if self.site_id:
-            site = next((s for s in sites if str(s.get('id')) == str(self.site_id)), None)
-            if not site:
-                raise WikiJsError(
-                    f"Site id '{self.site_id}' does not exist on this server. "
-                    f"Available sites: {known_sites()}"
-                )
-        elif self.site_hostname:
-            wanted = self.site_hostname.strip().lower()
-            site = next(
-                (s for s in sites if (s.get('hostname') or '').lower() == wanted), None
+        if site is None:
+            raise WikiJsError(
+                f"No Wiki.js site matches '{wanted}' on this server. Pass the site "
+                f"id or its hostname (WIKIJS_SITE_ID / --site-id / --site-hostname); "
+                f"the admin area lists them under Sites."
             )
-            if not site:
-                raise WikiJsError(
-                    f"No Wiki.js site is served on hostname '{self.site_hostname}'. "
-                    f"Available sites: {known_sites()}"
-                )
-            self.site_id = str(site['id'])
-        else:
-            # Fall back to the site served on the hostname the client was given.
-            # A catch-all site ("*") is not treated as a match: on a multi-site
-            # server it would silently swallow pages meant for a named site.
-            host = self.url.split('://', 1)[-1].split('/', 1)[0].split(':', 1)[0]
-            site = next(
-                (s for s in sites if (s.get('hostname') or '').lower() == host.lower()), None
-            )
-            if not site:
-                site = next((s for s in sites if s.get('isEnabled')), sites[0])
-                if len(sites) > 1:
-                    self.logger.warning(
-                        f"This Wiki.js 3 server hosts {len(sites)} sites and none is served "
-                        f"on '{host}'; defaulting to '{site.get('hostname')}' "
-                        f"[{site.get('id')}]. Set WIKIJS_SITE_ID (or pass --site-id / "
-                        f"--site-hostname) to choose. Sites: {known_sites()}"
-                    )
-            self.site_id = str(site['id'])
 
-        self.site_hostname = site.get('hostname')
+        self.site_id = str(site['id'])
+        self.site_hostname = site.get('hostname') or self.site_hostname
         self.site_title = site.get('title') or self.site_hostname
         self._page_index = None
+
+        if site.get('hostname') == '*' and not (named_id or named_hostname):
+            # The server answers for '*' when no site claims this hostname,
+            # so the pages would land in the fallback wiki, which on a
+            # multi-site server is rarely the one that was meant.
+            self.logger.warning(
+                f"No site claims '{self._url_host()}', so this is the server's "
+                f"catch-all site, '{self.site_title}' [{self.site_id}]. Set "
+                f"WIKIJS_SITE_ID (or --site-id / --site-hostname) to import "
+                f"into a specific wiki."
+            )
+
         self.logger.info(
             f"Connected to Wiki.js 3 (REST API at {self.api_path}) on {self.url}, "
             f"site '{self.site_title}' [{self.site_id}]"
         )
         return {'api_version': 3, 'site_id': self.site_id, 'site': site}
 
-    def _connect_to_configured_site(self) -> Dict[str, Any]:
-        """Confirm the configured site exists, without listing the sites.
+    def _url_host(self) -> str:
+        return self.url.split('://', 1)[-1].split('/', 1)[0].split(':', 1)[0]
 
-        Asking it for its pages is the cheapest route a personal access token
-        can reach that proves both the credential and the site id, so a wrong
-        id is reported now rather than as a failure on the first page.
+    def _fetch_site(
+        self,
+        id_or_hostname: str,
+        strict_hostname: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """One site, by id or by the hostname it is served on.
+
+        Unlike listing the sites, this route is open to a personal access
+        token, which is what makes --site-hostname usable with the credential
+        that can actually write.
+
+        Args:
+            id_or_hostname: Site id, or a hostname the server answers on.
+            strict_hostname: Refuse a site that is not served on exactly this
+                hostname. An unknown id is a 404, but an unknown *hostname*
+                is answered with the site that serves ``*``, so without this
+                a mistyped hostname resolves to the wrong wiki.
+
+        Raises:
+            WikiJsError: if ``strict_hostname`` and the hostname is not served.
         """
+        if not id_or_hostname:
+            return None
         try:
-            self.rest('GET', self._site_path('/pages/search'), params={'limit': 1})
-        except WikiJsPageNotFound as exc:
+            site = self.rest('GET', f'/sites/{quote(str(id_or_hostname), safe="")}')
+        except WikiJsPageNotFound:
+            return None
+        if not (isinstance(site, dict) and site.get('id')):
+            return None
+
+        served = str(site.get('hostname') or '')
+        if strict_hostname and served.lower() != str(id_or_hostname).lower():
             raise WikiJsError(
-                f"No site with id '{self.site_id}' on this server "
-                f"(or this token cannot reach it): {exc}"
+                f"No Wiki.js site is served on '{id_or_hostname}'. The server "
+                f"answered with its catch-all site instead: "
+                f"'{site.get('title')}' on '{served}' [{site.get('id')}]. "
+                f"Wiki.js answers an unknown hostname with the site that serves "
+                f"'*', so check the spelling - or pass the site id "
+                f"(WIKIJS_SITE_ID / --site-id), which is checked exactly."
+            )
+        return site
+
+    def _only_or_first_site(self) -> Optional[Dict[str, Any]]:
+        """The site to use when none was named and the URL does not name one."""
+        try:
+            sites = self.list_sites()
+        except WikiJsAuthError as exc:
+            if V3_NEEDS_API_KEY not in str(exc):
+                raise
+            raise WikiJsError(
+                f"No Wiki.js site is served on '{self._url_host()}', and this "
+                "credential is a personal access token, which cannot list the "
+                "sites to pick one. Set WIKIJS_SITE_ID (or pass --site-id / "
+                "--site-hostname) to say where the pages go; the admin area "
+                "lists the sites under Sites."
             ) from exc
 
-        self.site_title = None
-        self._page_index = None
-        self.logger.info(
-            f"Connected to Wiki.js 3 (REST API at {self.api_path}) on {self.url}, "
-            f"site [{self.site_id}] (configured; a personal access token cannot "
-            f"list the sites to name it)"
-        )
-        return {'api_version': 3, 'site_id': self.site_id, 'site': {'id': self.site_id}}
+        if not sites:
+            return None
+
+        site = next((s for s in sites if s.get('isEnabled')), sites[0])
+        if len(sites) > 1:
+            self.logger.warning(
+                f"This server hosts {len(sites)} sites and none is served on "
+                f"'{self._url_host()}'; defaulting to '{site.get('hostname')}' "
+                f"[{site.get('id')}]. Set WIKIJS_SITE_ID to choose."
+            )
+        return site
 
     def list_sites(self) -> List[Dict[str, Any]]:
         """List the sites hosted by this Wiki.js 3 server.

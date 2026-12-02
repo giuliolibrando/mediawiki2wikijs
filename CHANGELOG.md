@@ -12,6 +12,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI/CD pipeline setup
 - Docker container support
 
+## [0.11.1] - 2026-12-02
+
+### Fixed
+
+#### One export into several Wiki.js sites kept only one import's state
+`PageRecord` recorded a single `imported_hash` per page, so with one export
+feeding two sites - one Wiki.js site per MediaWiki section - a change pushed to
+the first site counted as pushed to the second, which then skipped it as
+unchanged and never received it. The bookkeeping (content hash, Wiki.js page id
+and timestamp) is now kept per target, keyed by `WikiJsClient.target_key`
+(the site id on Wiki.js 3, the server URL on Wiki.js 2).
+
+A manifest written by an older version still has its single unlabelled entry,
+which is used as the fallback for a target that has none of its own; that
+cannot hold a page back, because a page missing from a site is created whatever
+any hash says.
+
+#### `--site-hostname` could not be used with the credential that can write
+Resolving a hostname went through `GET /_api/sites`, an administrative route
+closed to a personal access token, so the one credential allowed to write pages
+could not name its destination by hostname. The site is now resolved with
+`GET /_api/sites/{siteIdOrHostname}`, which a token may use; listing every site
+is only the last resort, for when nothing was named at all.
+
+#### A mistyped `--site-hostname` imported into the wrong wiki
+Wiki.js answers an unknown hostname with the site that serves `*` - its
+catch-all - rather than with a 404, so a hostname with a typo in it resolved to
+a real but unintended site and the import went there. A hostname that was asked
+for explicitly must now come back as the hostname of the site that answers, and
+the run stops with the catch-all site named if it does not. A hostname taken
+from `WIKIJS_URL` because nothing was named is still allowed to resolve to the
+catch-all - that is what the server serves there - but it is now logged as a
+warning saying which site it picked.
+
 ## [0.11.0] - 2026-12-02
 
 ### Changed

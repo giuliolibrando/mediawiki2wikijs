@@ -257,8 +257,8 @@ def transform_export(
         record.tags = list(page.categories or [])
         record.wikijs_path = page.path or record.wikijs_path
         record.content_format = 'markdown'
-        # The content changed, so a previous import's hash no longer applies.
-        record.imported_hash = None
+        # The content changed, so no target's last import is current any more.
+        record.forget_imports()
 
         if not dry_run:
             metadata.update({

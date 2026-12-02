@@ -159,6 +159,17 @@ uv run python import_wikijs.py \
     --site-hostname wifi.wiki.example.it
 ```
 
+Both forms are checked against the server: an id that is not a site is
+refused, and so is a hostname no site is served on. That second check matters,
+because Wiki.js does **not** answer an unknown hostname with an error - it
+answers with the site that serves `*`, the server's catch-all. Without the
+check a typo in `--site-hostname` would quietly import a whole section into
+whichever wiki that is.
+
+The same export can be imported into several sites, and each one is tracked
+separately: the manifest records per site what it was last given, so a page
+already updated in one site is still pending for the other.
+
 `--filter-linked-from` walks the wiki's own links from a hub page, using the
 link graph recorded in the manifest, so it works offline on an export you
 already have. The other selectors:
@@ -233,8 +244,10 @@ so the pages it writes are attributed to them.
 pages and assets but not use an administrative route; an API key may list the
 sites but not write. Being a general administrator does not change this: Wiki.js
 refuses personal tokens on the administration area "whatever their scopes". So
-`--list-sites` needs an API key, and with a token the destination must be given
-as `WIKIJS_SITE_ID` (or `--site-id`), which the tool then verifies directly.
+`--list-sites` needs an API key, while the destination itself can be named with
+a token: `GET /_api/sites/{idOrHostname}` is not an administrative route, so
+`WIKIJS_SITE_ID`, `--site-id` and `--site-hostname` all work with one. Only
+*listing* the sites to pick one does not.
 
 ### Wiki.js 2: API key permissions
 

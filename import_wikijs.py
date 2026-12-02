@@ -322,6 +322,7 @@ def import_page(
     locale: str,
     editor: str,
     logger,
+    target_key: str = '',
 ) -> Tuple[bool, str, Optional[str]]:
     """Create or update one page in Wiki.js.
 
@@ -340,8 +341,13 @@ def import_page(
                 logger.info(f"Exists, skipping: {page.title} (/{page.path})")
                 return True, 'skipped', str(page_id) if page_id else None
 
-            # Unchanged since the last import: nothing to push.
-            if not force and record and record.imported_hash == new_hash:
+            # Unchanged since this target's last import: nothing to push.
+            # The comparison is per target, because the same export can be
+            # imported into several wikis, each at a different point.
+            if (
+                not force and record
+                and record.import_state(target_key)['hash'] == new_hash
+            ):
                 logger.info(f"Unchanged, skipping: {page.title} (/{page.path})")
                 return True, 'unchanged', str(page_id) if page_id else None
 
@@ -774,6 +780,11 @@ def main():
             existing_pages = None
 
         # Where the images actually ended up, which only the target knows.
+        # Which wiki this run writes to, for the manifest's per-target
+        # bookkeeping. Known only now: a Wiki.js 3 site is resolved by
+        # connect(), and --site-hostname does not name it directly.
+        target_key = client.target_key
+
         asset_url_map = build_asset_url_map(manifest, client, config.wikijs_asset_folder)
         if asset_url_map:
             logger.info(
@@ -832,6 +843,7 @@ def main():
                     locale=config.wikijs_locale,
                     editor=config.wikijs_editor,
                     logger=logger,
+                    target_key=target_key,
                 )
 
                 if success:
@@ -855,12 +867,13 @@ def main():
                             tags=list(page.categories or []),
                             content_format=page.content_format,
                         )
-                        target.wikijs_id = wikijs_id or target.wikijs_id
-                        target.imported_hash = content_hash(page.content)
-                        target.imported_at = datetime.now().isoformat(timespec='seconds')
+                        target.record_import(
+                            target_key, wikijs_id, content_hash(page.content),
+                            datetime.now().isoformat(timespec='seconds'),
+                        )
                         manifest.put_page(target)
 
-                        page_id = wikijs_id or target.wikijs_id
+                        page_id = wikijs_id or target.import_state(target_key)['id']
                         if wants_render and page_id and not render_unavailable:
                             outcome = client.request_render(page_id)
                             if outcome.succeeded:

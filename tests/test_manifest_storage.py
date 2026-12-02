@@ -257,3 +257,71 @@ def test_prune_is_case_exact_on_a_case_insensitive_filesystem(tmp_path):
     removed = manifest.prune_missing_pages()
 
     assert [r.title for r in removed] == ['kept']
+
+
+# ------------------------------------------- per-target import bookkeeping
+
+class _AnyTime:
+    """Matches the timestamp record_import() stamps for itself."""
+
+    def __eq__(self, other):
+        return isinstance(other, str) and other.startswith('20')
+
+
+ANY_TIME = _AnyTime()
+
+def test_each_target_tracks_what_it_was_given_separately():
+    """One export, two Wiki.js sites: pushing to one is not pushing to both."""
+    record = PageRecord(title='SSID nascosto', file='Main/SSID nascosto.md')
+    db, wifi = '3:site:aaa', '3:site:bbb'
+
+    record.record_import(db, page_id='11', content_hash_='v1')
+
+    assert record.import_state(db) == {'hash': 'v1', 'id': '11', 'at': ANY_TIME}
+    # Never imported there, so nothing is held back from the other site.
+    assert record.import_state(wifi)['hash'] == 'v1'  # falls back to the flat field
+    assert record.imports.get(wifi) is None
+
+    record.record_import(wifi, page_id='22', content_hash_='v1')
+    record.record_import(db, page_id='11', content_hash_='v2')
+
+    # The second site still holds v1, and keeps its own page id.
+    assert record.import_state(wifi)['hash'] == 'v1'
+    assert record.import_state(wifi)['id'] == '22'
+    assert record.import_state(db) == {'hash': 'v2', 'id': '11', 'at': ANY_TIME}
+
+
+def test_a_changed_page_is_pending_again_for_every_target():
+    record = PageRecord(title='Foo', file='Main/Foo.md')
+    record.record_import('3:site:aaa', '11', 'v1')
+    record.record_import('3:site:bbb', '22', 'v1')
+
+    record.forget_imports()
+
+    assert record.import_state('3:site:aaa')['hash'] is None
+    assert record.import_state('3:site:bbb')['hash'] is None
+
+
+def test_the_per_target_bookkeeping_survives_a_save_and_reload(tmp_path):
+    manifest = ExportManifest(tmp_path)
+    record = PageRecord(title='Foo', file='Main/Foo.md')
+    record.record_import('3:site:aaa', '11', 'v1')
+    manifest.put_page(record)
+    manifest.save()
+
+    reloaded = ExportManifest.load_or_new(tmp_path)
+    state = reloaded.page_by_file('Main/Foo.md').import_state('3:site:aaa')
+
+    assert (state['hash'], state['id']) == ('v1', '11')
+
+
+def test_put_page_keeps_the_targets_a_fresh_record_says_nothing_about(tmp_path):
+    manifest = ExportManifest(tmp_path)
+    old = PageRecord(title='Foo', file='Main/Foo.md')
+    old.record_import('3:site:aaa', '11', 'v1')
+    manifest.put_page(old)
+
+    # A re-export builds the record from scratch, with no import history.
+    manifest.put_page(PageRecord(title='Foo', file='Main/Foo.md'))
+
+    assert manifest.page_by_file('Main/Foo.md').import_state('3:site:aaa')['id'] == '11'

@@ -33,6 +33,7 @@ API = f"{BASE}{V3_API_PATH}"
 SITES_URL = f"{API}/sites"
 PAGES_URL = f"{API}/sites/{SITE_ID}/pages"
 SEARCH_URL = f"{API}/sites/{SITE_ID}/pages/search"
+SITE_URL = f"{API}/sites/{SITE_ID}"
 ASSETS_URL = f"{API}/sites/{SITE_ID}/assets"
 
 # What Wiki.js 3 answers a write made with an API key instead of a token.
@@ -234,11 +235,8 @@ def test_v2_upload_creates_a_missing_folder():
 # ------------------------------------------------------------------ Wiki.js 3
 
 @responses.activate
-def test_v3_connect_resolves_the_site_from_the_hostname():
-    responses.get(SITES_URL, json=[
-        site(id='other', hostname='wifi.example.com', title='WiFi'),
-        site(),
-    ])
+def test_v3_connect_resolves_the_site_from_the_url_hostname():
+    responses.get(f"{API}/sites/wiki.example.com", json=site())
 
     client = WikiJsClientV3(BASE, 'key')
     client.connect()
@@ -249,20 +247,21 @@ def test_v3_connect_resolves_the_site_from_the_hostname():
 
 @responses.activate
 def test_v3_connect_honours_an_explicit_site_hostname():
-    responses.get(SITES_URL, json=[
-        site(),
-        site(id='99999999-2222-3333-4444-555555555555', hostname='wifi.example.com'),
-    ])
+    other = '99999999-2222-3333-4444-555555555555'
+    responses.get(
+        f"{API}/sites/wifi.example.com",
+        json=site(id=other, hostname='wifi.example.com'),
+    )
 
     client = WikiJsClientV3(BASE, 'key', site_hostname='wifi.example.com')
     client.connect()
 
-    assert client.site_id == '99999999-2222-3333-4444-555555555555'
+    assert client.site_id == other
 
 
 @responses.activate
 def test_v3_connect_rejects_an_unknown_site_hostname():
-    responses.get(SITES_URL, json=[site()])
+    responses.get(f"{API}/sites/nope.example.com", status=404, json={'message': 'Not found'})
 
     client = WikiJsClientV3(BASE, 'key', site_hostname='nope.example.com')
 
@@ -270,17 +269,18 @@ def test_v3_connect_rejects_an_unknown_site_hostname():
         client.connect()
 
     assert 'nope.example.com' in str(excinfo.value)
-    assert 'wiki.example.com' in str(excinfo.value)   # lists what is available
+    assert 'WIKIJS_SITE_ID' in str(excinfo.value)
 
 
 @responses.activate
 def test_v3_connect_rejects_an_unknown_site_id():
-    responses.get(SITES_URL, json=[site()])
+    missing = '00000000-0000-0000-0000-000000000000'
+    responses.get(f"{API}/sites/{missing}", status=404, json={'message': 'Not found'})
 
     with pytest.raises(WikiJsError) as excinfo:
-        WikiJsClientV3(BASE, 'key', site_id='00000000-0000-0000-0000-000000000000').connect()
+        WikiJsClientV3(BASE, 'key', site_id=missing).connect()
 
-    assert 'does not exist' in str(excinfo.value)
+    assert missing in str(excinfo.value)
 
 
 @responses.activate
@@ -480,12 +480,47 @@ def test_v3_create_page_with_an_api_key_explains_that_a_token_is_needed():
 
 @responses.activate
 def test_v3_rest_404_says_the_server_is_not_a_v3_server():
-    responses.get(SITES_URL, status=404, json={'statusCode': 404, 'error': 'Not Found'})
+    # Fastify's own "no such route" shape, which a 2.x server answers with.
+    responses.get(
+        f"{API}/sites/wiki.example.com",
+        status=404,
+        json={'statusCode': 404, 'error': 'Not Found'},
+    )
 
     with pytest.raises(WikiJsError) as excinfo:
         WikiJsClientV3(BASE, 'key').connect()
 
     assert 'WIKIJS_API_VERSION=2' in str(excinfo.value)
+
+
+@responses.activate
+def test_v3_connect_refuses_the_catch_all_site_for_a_named_hostname():
+    """An unknown hostname is answered with the site serving '*', not a 404."""
+    responses.get(
+        f"{API}/sites/wifi.example.com",
+        json=site(hostname='*', title='Generic'),
+    )
+
+    client = WikiJsClientV3(BASE, 'key', site_hostname='wifi.example.com')
+
+    with pytest.raises(WikiJsError) as excinfo:
+        client.connect()
+
+    message = str(excinfo.value)
+    assert 'wifi.example.com' in message
+    assert 'catch-all' in message
+    assert client.site_id is None
+
+
+@responses.activate
+def test_v3_connect_accepts_the_catch_all_site_for_the_url_hostname():
+    """Nothing was named, so whatever the server serves there is the site."""
+    responses.get(f"{API}/sites/wiki.example.com", json=site(hostname='*'))
+
+    client = WikiJsClientV3(BASE, 'key')
+    client.connect()
+
+    assert client.site_id == SITE_ID
 
 
 def test_v3_asset_urls_are_served_below_files():
@@ -517,6 +552,7 @@ def test_factory_pins_the_version_without_probing():
 @responses.activate
 def test_factory_autodetects_and_connects_v3():
     responses.get(SITES_URL, json=[site()])
+    responses.get(f"{API}/sites/wiki.example.com", json=site())
 
     client = create_wikijs_client(BASE, 'key', api_version='auto')
 
@@ -526,17 +562,12 @@ def test_factory_autodetects_and_connects_v3():
 
 @responses.activate
 def test_factory_selects_the_site_by_id():
-    responses.get(SITES_URL, json=[
-        site(id='99999999-2222-3333-4444-555555555555', hostname='wifi.example.com'),
-        site(),
-    ])
+    other = '99999999-2222-3333-4444-555555555555'
+    responses.get(f"{API}/sites/{other}", json=site(id=other, hostname='wifi.example.com'))
 
-    client = create_wikijs_client(
-        BASE, 'key', api_version='3',
-        site_id='99999999-2222-3333-4444-555555555555',
-    )
+    client = create_wikijs_client(BASE, 'key', api_version='3', site_id=other)
 
-    assert client.site_id == '99999999-2222-3333-4444-555555555555'
+    assert client.site_id == other
 
 
 def test_factory_rejects_an_unknown_version():
@@ -551,19 +582,21 @@ def test_duplicate_detection_ignores_unrelated_failures():
 # ------------------------------------- Wiki.js 3 with a personal access token
 
 @responses.activate
-def test_v3_connect_uses_the_configured_site_when_it_cannot_list_them():
-    # A token may write pages but not list sites; the site id stands in.
-    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
-    responses.get(SEARCH_URL, json={'results': [], 'totalHits': 0})
+def test_v3_connect_resolves_a_site_without_ever_listing_them():
+    """A token may read one site but not list them, so look the one up."""
+    responses.get(SITE_URL, json=site())
 
     client = WikiJsClientV3(BASE, 'token', site_id=SITE_ID)
     client.connect()
 
     assert client.site_id == SITE_ID
+    assert [c.request.url for c in responses.calls] == [SITE_URL]
 
 
 @responses.activate
-def test_v3_connect_without_a_site_id_says_to_configure_one():
+def test_v3_connect_without_a_site_falls_back_and_explains_the_token():
+    # The URL's hostname is not a site, and listing them is closed to a token.
+    responses.get(f"{API}/sites/wiki.example.com", status=404, json={'message': 'x'})
     responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
 
     with pytest.raises(WikiJsError) as excinfo:
@@ -573,14 +606,14 @@ def test_v3_connect_without_a_site_id_says_to_configure_one():
 
 
 @responses.activate
-def test_v3_connect_rejects_a_site_id_that_is_not_there():
-    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
-    responses.get(SEARCH_URL, status=404, json={'message': 'Site not found'})
+def test_v3_connect_falls_back_to_the_listing_when_nothing_was_named():
+    responses.get(f"{API}/sites/wiki.example.com", status=404, json={'message': 'x'})
+    responses.get(SITES_URL, json=[site(hostname='elsewhere.example.com')])
 
-    with pytest.raises(WikiJsError) as excinfo:
-        WikiJsClientV3(BASE, 'token', site_id=SITE_ID).connect()
+    client = WikiJsClientV3(BASE, 'key')
+    client.connect()
 
-    assert SITE_ID in str(excinfo.value)
+    assert client.site_id == SITE_ID
 
 
 @responses.activate

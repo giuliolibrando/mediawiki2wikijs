@@ -47,10 +47,54 @@ class PageRecord:
     images: List[str] = field(default_factory=list)
     content_format: str = "wikitext"     # "wikitext" | "markdown"
     exported_at: Optional[str] = None
-    # Import bookkeeping (filled in by import_wikijs.py)
+    # Import bookkeeping (filled in by import_wikijs.py). One export can be
+    # imported into several wikis - one Wiki.js site per MediaWiki section,
+    # say - and each of them is at a different point: a page already updated
+    # in one still has to be pushed to the other, and its page id differs
+    # between them. So the bookkeeping is kept per target, keyed by
+    # ``WikiJsClient.target_key``. The three flat fields below mirror the last
+    # import and are what a manifest written by an older version has; they are
+    # the fallback for a target with no entry of its own.
+    imports: Dict[str, Dict[str, Optional[str]]] = field(default_factory=dict)
     wikijs_id: Optional[str] = None
     imported_hash: Optional[str] = None
     imported_at: Optional[str] = None
+
+    def import_state(self, target: str) -> Dict[str, Optional[str]]:
+        """What is known about this page in one target wiki.
+
+        Returns:
+            Dict with 'hash', 'id' and 'at'; the values are None when this
+            page was never imported into that target.
+        """
+        state = self.imports.get(target)
+        if state is not None:
+            return state
+        # A manifest from before per-target bookkeeping, or one target that
+        # has always been the only one. Reusing the flat fields cannot make
+        # the import skip a page it should push: a page missing from a target
+        # is created regardless of any hash.
+        return {'hash': self.imported_hash, 'id': self.wikijs_id, 'at': self.imported_at}
+
+    def record_import(
+        self,
+        target: str,
+        page_id: Optional[str],
+        content_hash_: Optional[str],
+        at: Optional[str] = None,
+    ):
+        """Record that this page is now in ``target`` with this content."""
+        at = at or datetime.now().isoformat(timespec='seconds')
+        state = self.imports.setdefault(target, {})
+        state.update({'hash': content_hash_, 'id': page_id or state.get('id'), 'at': at})
+        self.imported_hash = content_hash_
+        self.wikijs_id = page_id or self.wikijs_id
+        self.imported_at = at
+
+    def forget_imports(self):
+        """Drop what every target was last given, because the content changed."""
+        self.imports = {}
+        self.imported_hash = None
 
     def key(self) -> str:
         """Stable identity of this page across runs.
@@ -230,6 +274,9 @@ class ExportManifest:
             record.wikijs_id = record.wikijs_id or existing.wikijs_id
             record.imported_hash = record.imported_hash or existing.imported_hash
             record.imported_at = record.imported_at or existing.imported_at
+            # Targets this record says nothing about keep what they had.
+            for target, state in (existing.imports or {}).items():
+                record.imports.setdefault(target, state)
         self.pages[record.key()] = record
         return record
 
