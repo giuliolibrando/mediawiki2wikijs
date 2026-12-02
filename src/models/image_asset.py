@@ -36,7 +36,7 @@ class ImageAsset:
 
     original_filename: str
     url: str
-    page_references: List[str]
+    page_references: List[str] = field(default_factory=list)
     download_status: DownloadStatus = DownloadStatus.PENDING
     renamed_filename: Optional[str] = None
     local_path: Optional[str] = None
@@ -51,8 +51,6 @@ class ImageAsset:
             raise ValueError("Image filename cannot be empty")
         if not self.url:
             raise ValueError("Image URL cannot be empty")
-        if not self.page_references:
-            raise ValueError("Image must be referenced by at least one page")
         if self.size_bytes is not None and self.size_bytes < 0:
             raise ValueError("Image size must be positive")
 

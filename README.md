@@ -1,273 +1,334 @@
 # MediaWiki to Wiki.js Migration Tool
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Wiki.js 2 & 3](https://img.shields.io/badge/Wiki.js-2.x%20%7C%203.x-success.svg)](https://js.wiki/)
 [![Pandoc Required](https://img.shields.io/badge/requires-pandoc-orange.svg)](https://pandoc.org/)
 
-A comprehensive Python-based tool for migrating complete MediaWiki sites to Wiki.js, preserving page organization, internal links, images, and categories. Designed for reliability with checkpoint/resume functionality and automatic authentication management.
+Migrate a MediaWiki site to Wiki.js: pages, images, internal links and
+categories. Supports **Wiki.js 2.x and Wiki.js 3.x**, is safe to run more than
+once over the same export, and can import one section of a wiki at a time into
+separate Wiki.js sites.
 
-## ✨ Features
+## Features
 
-- **Complete Export**: Extract all pages, images, and metadata from MediaWiki (v1.13.5+)
-- **Content Transformation**: Convert wikitext to markdown with automatic link and image reference updates
-- **Intelligent Import**: Create pages and upload images to Wiki.js via GraphQL API
-- **Resumable Operations**: Checkpoint every 10 pages for large wiki migrations
-- **Flexible Authentication**: Supports both public wikis (anonymous access) and private wikis (automatic reconnection on timeout)
-- **Dry-Run Mode**: Preview operations without making changes
-- **Link Depth Control**: Configurable BFS traversal for selective export
-- **Error Recovery**: Comprehensive logging with CSV error reports
+- **Three independent steps** — export, transform, import. Each can be re-run
+  on its own, so a failure never forces you to start over.
+- **Wiki.js 2 and 3** — the two have incompatible GraphQL APIs; the version is
+  detected automatically, or pinned with `WIKIJS_API_VERSION`.
+- **Multi-site aware** — a Wiki.js 3 server hosting one site per hostname takes
+  `--site-id` / `--site-hostname` to choose the destination.
+- **Section selection** — import only the pages reachable from a hub page, or
+  matching a tag, namespace, path or regular expression.
+- **Repeatable and incremental** — unchanged pages are skipped on re-export
+  (by MediaWiki revision) and on re-import (by content hash).
+- **Resumable** — checkpoints for both export and import, kept separately.
+- **Self-describing export** — every page carries YAML front matter and is
+  indexed in `export_manifest.json`, so the directory can be committed to git
+  and edited by hand.
+- **Public and private wikis** — anonymous access, or login first for a
+  read-protected wiki.
+- **Dry-run everywhere**, CSV error logs and JSON reports.
 
 ## Requirements
 
-- **Python**: 3.9 or higher (3.11+ recommended for performance)
-- **Pandoc**: System-level installation required for wikitext→markdown conversion
-- **Network**: HTTP/HTTPS access to both MediaWiki and Wiki.js instances
+- **Python** 3.11 or newer
+- **Pandoc** — for the wikitext → markdown conversion (export/transform only)
+- Network access to MediaWiki (export) and to Wiki.js (import)
 
 ### Install Pandoc
 
-**macOS** (via Homebrew):
 ```bash
-brew install pandoc
+brew install pandoc                 # macOS
+sudo apt-get install pandoc         # Debian/Ubuntu
 ```
 
-**Linux** (Debian/Ubuntu):
-```bash
-sudo apt-get install pandoc
-```
-
-**Windows**: Download from https://pandoc.org/installing.html
-
-## 📋 Table of Contents
-
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Usage Examples](#usage-examples)
-- [Documentation](#documentation)
-- [Project Structure](#project-structure)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [License](#license)
+Windows: https://pandoc.org/installing.html
 
 ## Installation
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/sbonaime/mediawiki2wikijs.git
-   cd mediawiki2wikijs
-   ```
-
-2. **Install dependencies with uv**:
-   ```bash
-   uv sync
-   ```
-
-3. **Configure settings**:
-   ```bash
-   cp .env.example .env
-   # Edit .env with your MediaWiki URL and Wiki.js credentials
-   # Note: MediaWiki username/password are optional (leave empty for public wikis)
-   ```
-
-## Quick Start
-
-### 1. Export from MediaWiki
-
 ```bash
-uv run python src/export_mediawiki.py
+git clone https://github.com/sbonaime/mediawiki2wikijs.git
+cd mediawiki2wikijs
+uv sync                             # or: pip install -r requirements.txt
+cp .env.example .env                # then edit .env
 ```
 
-This will:
-- Connect to your MediaWiki instance
-- Export all pages to `export_output/` directory
-- Download all images
-- Convert content to markdown
-- Save checkpoint every 10 pages
-
-### 2. Import to Wiki.js
+## Quick start
 
 ```bash
-uv run python src/import_wikijs.py --source ./export_output
+# 1. Export from MediaWiki (converts to markdown as it goes)
+uv run python export.py
+
+# 2. Check what would be imported
+uv run python import_wikijs.py --dry-run
+
+# 3. Import into Wiki.js
+uv run python import_wikijs.py
 ```
 
-This will:
-- Connect to your Wiki.js instance
-- Create all pages with markdown content
-- Upload all images
-- Update internal links
+The export lands in `EXPORT_DIR` (default `./export_output`):
+
+```
+export_output/
+├── export_manifest.json        index: pages, images, revisions, import state
+├── Main/
+│   └── Anagrafe Studenti.md    YAML front matter + markdown
+├── images/
+│   └── stud-internazionali.jpg one copy per MediaWiki file
+├── .checkpoint-export          resume state (one per operation)
+├── .checkpoint-import
+├── errors.csv
+└── export_report.json
+```
+
+## The three steps
+
+### `export.py` — MediaWiki → local files
+
+Needs only the `MEDIAWIKI_*` settings.
+
+```bash
+uv run python export.py                                   # Main namespace
+uv run python export.py --namespaces 0 10 14              # Main, Template, Category
+uv run python export.py --start-page "Pagina principale" --max-depth 2
+uv run python export.py --incremental                     # only what changed
+uv run python export.py --resume                          # continue after a stop
+uv run python export.py --no-transform                    # keep raw wikitext
+uv run python export.py --dry-run
+```
+
+### `transform.py` — wikitext → Wiki.js markdown
+
+Offline; needs only Pandoc. `export.py` already runs this as its last phase, so
+reach for it to convert an export taken with `--no-transform`, to re-run the
+conversion after exporting more pages (so more links resolve), or to convert an
+export made by an older version of this tool.
+
+```bash
+uv run python transform.py                # everything still raw wikitext
+uv run python transform.py --force        # re-convert everything
+uv run python transform.py --limit 3      # try it on three pages first
+uv run python transform.py --dry-run
+```
+
+### `import_wikijs.py` — local files → Wiki.js
+
+Needs only the `WIKIJS_*` settings.
+
+```bash
+uv run python import_wikijs.py --dry-run
+uv run python import_wikijs.py
+uv run python import_wikijs.py --force         # overwrite unchanged pages too
+uv run python import_wikijs.py --skip-existing # never touch existing pages
+uv run python import_wikijs.py --resume
+uv run python import_wikijs.py --images-only
+```
+
+Images are uploaded before the pages, so the links resolve as soon as a page
+appears. A second import only pushes the pages whose content actually changed.
+
+## Importing one section at a time
+
+A MediaWiki often holds several independent bodies of documentation. Wiki.js 3
+can serve one site per hostname, so each section can go to its own site.
+
+On a multi-site Wiki.js 3, **the GraphQL API lives on the main instance only** —
+the per-site hostnames do not expose it. So `WIKIJS_URL` always points at the
+main instance, and the destination site is chosen with `--site-id` or
+`--site-hostname`:
+
+```bash
+# Which sites exist, and what are their ids?
+uv run python import_wikijs.py --list-sites
+
+# Which pages would a section cover? (no connection to Wiki.js)
+uv run python import_wikijs.py --filter-linked-from "Settore Basi Dati" --list-selection
+
+# Import each section into its own site
+uv run python import_wikijs.py \
+    --filter-linked-from "Settore Basi Dati" \
+    --site-hostname basidati.wiki.example.it
+
+uv run python import_wikijs.py \
+    --filter-linked-from "Settore WIFI" \
+    --site-hostname wifi.wiki.example.it
+```
+
+`--filter-linked-from` walks the wiki's own links from a hub page, using the
+link graph recorded in the manifest, so it works offline on an export you
+already have. The other selectors:
+
+| Option | Selects |
+|---|---|
+| `--filter-linked-from TITLE` | pages reachable from a hub page (repeatable) |
+| `--filter-depth N` | how many link hops to follow (`-1` = unlimited) |
+| `--filter-title TITLE` | one exact title (repeatable) |
+| `--filter-title-regex REGEX` | titles matching a regular expression |
+| `--filter-namespace NAME` | a whole namespace, e.g. `Help` |
+| `--filter-tag TAG` | a tag / MediaWiki category |
+| `--filter-path PREFIX` | a target path prefix |
+| `--filter-list FILE` | titles listed in a file, one per line |
+| `--exclude-title-regex REGEX` | drops matching pages afterwards |
+
+Filters combine with OR; exclusions are applied last. Only the images used by
+the selected pages are uploaded.
+
+## Wiki.js 2 vs Wiki.js 3
+
+The tool speaks both. The differences it handles for you:
+
+| | Wiki.js 2.x | Wiki.js 3.x |
+|---|---|---|
+| GraphQL endpoint | `/graphql` | `/_graphql` |
+| Create a page | `pages { create(...) }` | `createPage(..., siteId:, publishState:)` |
+| Update a page | `pages { update(id: Int!, ...) }` | `updatePage(id: UUID!, patch: {...})` |
+| Read a page | `pages { singleByPath(...) }` | `pageByPath(siteId:, path:)` |
+| Mutation result | `responseResult { succeeded errorCode }` | `operation { succeeded slug message }` |
+| Page id | integer | UUID |
+| Upload an asset | `POST /u` (multipart) | `uploadAssets` (GraphQL multipart) |
+| Asset folders | created explicitly | created from `folderPath` |
+| Sites | one per instance | several, chosen by `siteId` |
+
+Pin the version with `WIKIJS_API_VERSION=2` or `3` if the probe guesses wrong,
+and override the endpoint with `WIKIJS_GRAPHQL_PATH` if it is proxied elsewhere.
+
+### API key permissions
+
+Create the key under *Administration → API*. Its group needs:
+
+- `read:pages`, `write:pages`, `manage:pages`
+- `read:assets`, `write:assets`
+- `read:system` (Wiki.js 2 version probe) / `manage:system` (asset folders)
 
 ## Configuration
 
-### Environment Variables
+All settings live in `.env`; see [.env.example](.env.example) for the full,
+commented list. The ones worth knowing:
 
-Edit your `.env` file with these settings:
+| Variable | Default | Purpose |
+|---|---|---|
+| `MEDIAWIKI_URL` | — | Source wiki (export only) |
+| `MEDIAWIKI_USERNAME` / `_PASSWORD` | empty | Required for a read-protected wiki |
+| `MEDIAWIKI_NAMESPACES` | `0` | Namespaces to export by default |
+| `WIKIJS_URL` | — | Target instance that serves the GraphQL API |
+| `WIKIJS_API_KEY` | — | Wiki.js API key |
+| `WIKIJS_API_VERSION` | `auto` | `auto`, `2` or `3` |
+| `WIKIJS_SITE_ID` | empty | Wiki.js 3 destination site |
+| `WIKIJS_GRAPHQL_PATH` | version default | Override a proxied endpoint |
+| `WIKIJS_LOCALE` | `en` | Locale of the imported pages |
+| `WIKIJS_PATH_PREFIX` | empty | Prefix for every page path |
+| `WIKIJS_ASSET_FOLDER` | `mediawiki` | Asset folder for the images |
+| `INCLUDE_NAMESPACE_IN_PATH` | `false` | Keep the namespace as a path segment |
+| `EXPORT_DIR` | `./export_output` | Where the export lives |
+| `CHECKPOINT_FREQUENCY` | `10` | Pages between checkpoints |
+| `VERIFY_SSL` | `true` | `false` for self-signed certificates |
+| `REQUEST_TIMEOUT` | `60` | Per-request timeout in seconds |
+
+Every setting can be overridden per run on the command line; see `--help`.
+
+## Front matter
+
+Each exported page starts with its own metadata, so the export directory is
+self-describing and survives hand editing:
+
+```markdown
+---
+content_format: markdown
+namespace: Main
+revision_id: '787'
+source_id: '42'
+source_url: http://wiki.example.com/wiki/Anagrafe_Studenti
+tags:
+- basi-dati
+title: Anagrafe Studenti
+wikijs_path: anagrafe-studenti
+---
+
+Page content...
+```
+
+Edit `title`, `wikijs_path` or `tags` and the next import follows your change.
+The front matter is stripped before the content is sent to Wiki.js.
+
+## Project structure
+
+```
+export.py                 MediaWiki -> local files
+transform.py              wikitext -> Wiki.js markdown (offline)
+import_wikijs.py          local files -> Wiki.js
+src/lib/
+  config.py               settings from .env
+  mediawiki_client.py     MediaWiki API (mwclient), legacy-version tolerant
+  wikijs_client.py        Wiki.js 2.x and 3.x GraphQL clients + autodetection
+  content_transformer.py  Pandoc conversion, link and image rewriting
+  transform_runner.py     the transformation phase, shared by the two entry points
+  selection.py            which pages take part in an import
+  manifest.py             export_manifest.json
+  frontmatter.py          YAML front matter
+  storage_manager.py      directory layout, checkpoints
+  image_processor.py      downloads, deterministic asset names
+  link_traversal.py       BFS over wiki links
+  slugify.py              paths and filenames
+  logger.py               logging, CSV error log
+src/models/               WikiPage, ImageAsset, Checkpoint, MigrationReport
+tests/                    128 tests, no live server needed
+```
+
+## Tests
 
 ```bash
-# MediaWiki Configuration
-MEDIAWIKI_URL=https://wiki.example.com
-
-# Optional: For private wikis that require authentication
-# Leave empty for public wikis
-MEDIAWIKI_USERNAME=YourUsername
-MEDIAWIKI_PASSWORD=YourPassword
-
-# Wiki.js Configuration (required)
-WIKIJS_URL=https://newwiki.example.com
-WIKIJS_API_KEY=your-api-key-here
-
-# Optional Settings
-EXPORT_DIR=./export_output
-CHECKPOINT_FREQUENCY=10
-MAX_LINK_DEPTH=-1
-LOG_LEVEL=INFO
+uv run pytest              # or: uv run pytest -v
 ```
 
-**Public vs Private Wikis:**
-- **Public wikis**: Leave `MEDIAWIKI_USERNAME` and `MEDIAWIKI_PASSWORD` empty or remove them. The tool will connect anonymously.
-- **Private wikis**: Provide valid credentials. The tool will automatically handle authentication and reconnection on timeout.
-
-## Usage Examples
-
-### Export Options
-
-```bash
-# Dry run (preview without downloading)
-uv run python src/export_mediawiki.py --dry-run
-
-# Limit link depth
-uv run python src/export_mediawiki.py --link-depth 2
-
-# Resume interrupted export
-uv run python src/export_mediawiki.py --resume
-
-# Export specific namespaces
-uv run python src/export_mediawiki.py --namespaces 0,2
-
-# Verbose logging
-uv run python src/export_mediawiki.py --verbose
-```
-
-### Import Options
-
-```bash
-# Dry run (preview without creating pages)
-uv run python src/import_wikijs.py --source ./export_output --dry-run
-
-# Skip existing pages
-uv run python src/import_wikijs.py --source ./export_output --skip-existing
-
-# Force overwrite existing pages
-uv run python src/import_wikijs.py --source ./export_output --force
-
-# Resume interrupted import
-uv run python src/import_wikijs.py --source ./export_output --resume
-```
-
-## Documentation
-
-- **[Quickstart Guide](specs/001-mediawiki-wikijs-migration/quickstart.md)**: Detailed installation and usage instructions
-- **[Feature Specification](specs/001-mediawiki-wikijs-migration/spec.md)**: Complete feature requirements
-- **[Implementation Plan](specs/001-mediawiki-wikijs-migration/plan.md)**: Technical architecture and design
-- **[API Contracts](specs/001-mediawiki-wikijs-migration/contracts/)**: MediaWiki and Wiki.js API documentation
-
-## Project Structure
-
-```
-src/
-├── export_mediawiki.py        # Export CLI script
-├── import_wikijs.py           # Import CLI script
-├── lib/                       # Shared library code
-│   ├── config.py              # Configuration management
-│   ├── logger.py              # Logging utilities
-│   ├── mediawiki_client.py    # MediaWiki API client
-│   ├── wikijs_client.py       # Wiki.js GraphQL client
-│   ├── content_transformer.py # Markup conversion
-│   ├── storage_manager.py     # File system operations
-│   ├── image_processor.py     # Image handling
-│   └── auth_manager.py        # Authentication management
-└── models/                    # Data models
-    ├── wiki_page.py           # Page entity
-    ├── image_asset.py         # Image entity
-    ├── link_reference.py      # Link relationship
-    ├── checkpoint.py          # Checkpoint state
-    └── migration_report.py    # Migration report
-
-tests/
-├── unit/                      # Unit tests
-├── integration/               # Integration tests
-└── contract/                  # API contract tests
-```
+The Wiki.js API is mocked, so the suite needs neither a MediaWiki nor a Wiki.js
+instance. The content tests skip themselves when Pandoc is missing.
 
 ## Troubleshooting
 
-### Authentication Timeout
-If you see "Authentication failed: Session expired", the script will automatically reconnect after 5 minutes of inactivity.
+**`readapidenied` from MediaWiki** — the wiki does not allow anonymous API
+access. Set `MEDIAWIKI_USERNAME`/`MEDIAWIKI_PASSWORD`, or allow API reads on the
+server with `$wgGroupPermissions['*']['read'] = true;` in `LocalSettings.php`
+(on MediaWiki < 1.32 also check `$wgEnableAPI = true;`). The tool logs in before
+its first query, which is what a read-protected wiki requires.
 
-### Pandoc Not Found
-Install Pandoc system-wide (see Requirements section above).
+**`No GraphQL endpoint at ... (HTTP 404)`** — Wiki.js 2 serves GraphQL on
+`/graphql` and Wiki.js 3 on `/_graphql`; the tool tries both. If both 404,
+check that the instance is running and that the reverse proxy in front of it
+forwards **POST** requests. A proxy that only passes GET makes the API
+unreachable while the site itself still loads in a browser.
 
-### Image Download Failures
-Check that your MediaWiki bot user has `read` permissions on the File namespace.
+**`Wiki.js rejected the API key`** — the key is wrong, expired or its group
+lacks `write:pages` / `write:assets`.
 
-### Page Already Exists
-Use `--skip-existing` flag to skip existing pages, or `--force` to overwrite.
+**Wiki.js 3: pages land on the wrong site** — run `--list-sites` and pass
+`--site-id` or `--site-hostname`. `WIKIJS_URL` must stay on the instance that
+serves the API.
 
-## 🤝 Contributing
+**`Pandoc is required`** — install Pandoc, or run `export.py --no-transform` and
+convert later with `transform.py`.
 
-Contributions are welcome! Here's how you can help:
+**Internal links 404 in Wiki.js** — the target was not part of the export. The
+transform reports the unresolved titles; export those pages too and re-run
+`transform.py --force` so the links resolve.
 
-1. **Fork the repository**
-2. **Create a feature branch**: `git checkout -b feature/amazing-feature`
-3. **Make your changes**: Follow existing code style and add tests
-4. **Commit**: `git commit -m 'Add amazing feature'`
-5. **Push**: `git push origin feature/amazing-feature`
-6. **Open a Pull Request**
+**MediaWiki templates appear as `{{Template}}`** — Pandoc cannot expand
+templates. The transform lists the ones it found so you can recreate them in
+Wiki.js by hand.
 
-See [tasks.md](specs/001-mediawiki-wikijs-migration/tasks.md) for planned features and open tasks.
+**Images are missing** — images and documents are downloaded through the same
+authenticated session as the API. Check `errors.csv`, and that the files are
+local to the wiki (files on a remote repository such as Commons have no local
+URL to download).
 
-### Development Setup
+**Self-signed certificates** — `VERIFY_SSL=false` skips verification and allows
+legacy TLS ciphers for old MediaWiki servers.
 
-```bash
-# Install development dependencies
-uv sync
+## Contributing
 
-# Run tests
-uv run pytest tests/
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please run `uv run pytest` before
+opening a pull request.
 
-# Run linting
-uv run ruff check src/
-```
+## License
 
-## � Changelog
-
-See [CHANGELOG.md](CHANGELOG.md) for a detailed history of changes and releases.
-
-## �📜 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🆘 Support
-
-For issues and questions:
-- 📖 Review the [Quickstart Guide](specs/001-mediawiki-wikijs-migration/quickstart.md)
-- 🔧 Check the [Troubleshooting section](specs/001-mediawiki-wikijs-migration/quickstart.md#troubleshooting)
-- 🐛 Create a [GitHub issue](https://github.com/sbonaime/mediawiki2wikijs/issues) with error logs and `export_metadata.json`
-
-## 🙏 Acknowledgments
-
-- **MediaWiki API**: Powered by [mwclient](https://github.com/mwclient/mwclient)
-- **Wiki.js GraphQL**: Using [gql](https://github.com/graphql-python/gql)
-- **Pandoc**: Universal document converter by John MacFarlane
-
-## 📊 Status
-
-**Project Status**: ✅ **MVP Complete** (70% of planned features implemented)
-
-- ✅ Phase 1-2: Setup and foundational infrastructure
-- ✅ Phase 3: MediaWiki export with BFS traversal
-- ✅ Phase 4: Content transformation (wikitext→markdown)
-- ✅ Phase 5: Wiki.js import with GraphQL
-- ⏳ Phase 6: Verification tools (planned)
-- ⏳ Phase 7: Testing and polish (planned)
-
-See [tasks.md](specs/001-mediawiki-wikijs-migration/tasks.md) for detailed progress tracking.
+MIT — see [LICENSE](LICENSE).

@@ -8,10 +8,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned Features
-- Verification tools for migration completeness (Phase 6)
-- Comprehensive test suite (Phase 7)
+- Verification tool to compare a migration against the source wiki
 - CI/CD pipeline setup
 - Docker container support
+
+## [0.10.0] - 2026-12-02
+
+### Added
+
+#### Wiki.js 3.x support
+- `src/lib/wikijs_client.py` rewritten as `WikiJsClientV2` and `WikiJsClientV3`
+  behind one interface, with `create_wikijs_client()` and `detect_api_version()`
+- Wiki.js 3 uses root-level `createPage`/`updatePage(patch:)`/`pageByPath`,
+  requires a `siteId` and a `publishState`, exposes page ids as UUIDs, has no
+  `errorCode` on its `Operation` type, and serves GraphQL on `/_graphql`
+  instead of `/graphql` - all handled
+- Wiki.js 3 asset uploads via the GraphQL multipart request specification
+  (`uploadAssets`), with the `Apollo-Require-Preflight` header that Apollo
+  Server's CSRF protection requires
+- Multi-site Wiki.js 3: `--list-sites`, `--site-id`, `--site-hostname` and
+  `WIKIJS_SITE_ID` choose the destination site, while `WIKIJS_URL` stays on the
+  instance that serves the API
+- `WIKIJS_API_VERSION` (`auto`/`2`/`3`) and `WIKIJS_GRAPHQL_PATH` overrides
+
+#### Section selection
+- `src/lib/selection.py`: import part of an export, by reachability from a hub
+  page (`--filter-linked-from`, `--filter-depth`), title, regular expression,
+  namespace, tag, path prefix or a list file, with `--exclude-title-regex`
+- `--list-selection` previews a selection without contacting Wiki.js
+- Only the images used by the selected pages are uploaded
+- The page link graph is recorded in the manifest, so selection works offline
+
+#### Repeatable export and import
+- `export_manifest.json` (`src/lib/manifest.py`) indexes every page and image
+  with its MediaWiki revision, target path, tags, links and import state
+- YAML front matter on every exported page (`src/lib/frontmatter.py`), so the
+  export is self-describing, editable by hand and reviewable in git
+- `export.py --incremental` skips pages whose MediaWiki revision is unchanged
+- `import_wikijs.py` skips pages whose content is unchanged since the last
+  import, unless `--force`
+- `transform.py`: a standalone transformation step for an export already on
+  disk, including exports made by earlier versions (no manifest, no front
+  matter)
+- Export and import keep separate checkpoint files
+
+#### Other
+- `tests/`: 128 tests with the Wiki.js API mocked; no live server needed
+- `--env-file`, `--verbose`, `--list-sites`, `--list-selection`,
+  `--images-only`, `--graphql-path`, `--locale`, `--path-prefix`,
+  `--asset-folder` command-line options
+- `MEDIAWIKI_NAMESPACES`, `WIKIJS_LOCALE`, `WIKIJS_EDITOR`,
+  `WIKIJS_PATH_PREFIX`, `WIKIJS_ASSET_FOLDER`, `INCLUDE_NAMESPACE_IN_PATH`,
+  `REQUEST_TIMEOUT` settings
+
+### Fixed
+
+#### Blockers
+- Import crashed on every page: `WikiPage` required a non-empty `url`, which a
+  page rebuilt from a file does not have
+- No image was ever exported: `ImageAsset` required a non-empty
+  `page_references` while `get_image_info()` passed an empty list, and that
+  method asked mwclient for `File:File:<name>` because `site.images[...]`
+  already adds the prefix
+- Export of a read-protected wiki always failed with `readapidenied`:
+  `site_init()` ran before the login, but such a wiki answers nothing until the
+  client has logged in
+- The transformation phase did nothing useful: it never built an image mapping,
+  and its link rewriting could not match Pandoc's output, which renders
+  `[[links]]` as raw `<a class="wikilink">` HTML. The conversion now targets
+  `gfm-raw_html`, so links and images come out as real markdown
+- Wiki.js 2 asset uploads always failed: the `/u` endpoint needs a
+  `mediaUpload` form field carrying JSON folder metadata, and answers with the
+  plain text `ok` rather than JSON
+- `--resume` never skipped anything: the export recorded MediaWiki page ids but
+  looked them up by title, and the import keyed its checkpoint on Python's
+  `hash()`, which is randomised per process
+- Export and import shared one `.checkpoint` file and overwrote each other
+- `pages_failed` was counted twice, because `MigrationReport.add_error()` also
+  incremented it
+- A page-collision check compared against Wiki.js error code 1001 instead of
+  6002, so a duplicate path was reported as a hard failure
+- `export.py --output` only updated one of the two export-directory fields, so
+  errors and reports were written to the directory from `.env`
+- `import_wikijs.py` constructed a `ContentTransformer` just to slug a title,
+  which made Pandoc a hard requirement of the import
+- Catastrophic regex backtracking froze the transformation on pages containing
+  an unterminated bracket
+
+#### Correctness
+- `get_page_by_path()` no longer reports a failed request as "page not found",
+  which could create duplicates; the import now builds one bulk page index
+- Images are downloaded through the MediaWiki API session, so login cookies and
+  `VERIFY_SSL` apply to them; an HTML response is detected instead of being
+  saved as an image, and partial downloads are cleaned up
+- Exported image filenames are deterministic and derived from the file itself,
+  so an image used by several pages is stored, uploaded and referenced once;
+  MediaWiki's `_`/space and first-letter-case title equivalence is honoured
+- Slugs transliterate accented characters (`università` → `universita`) instead
+  of replacing them with hyphens
+- Namespaced titles such as `Help:Foo` are no longer mistaken for URLs, and
+  localised `File:` aliases (`Immagine:`, `Datei:`, ...) are recognised
+- Categories are read from the wikitext as well as the API, and `[[Category:]]`
+  markers are removed from the body instead of being rendered
+- Section anchors in links are slugified; unresolved links and unexpanded
+  templates are reported
+- `storage.list_pages()` recurses and skips the images directory
+- Images are uploaded before the pages, so links resolve immediately
+- Export no longer requires the Wiki.js settings, and import no longer requires
+  the MediaWiki settings
+- Clearer errors throughout: a 404 endpoint, a rejected API key, a missing
+  Pandoc and an unknown site each say what to do next
+
+### Changed
+- Export transforms to markdown by default; `--no-transform` keeps the wikitext
+- Images are stored in one top-level `images/` directory rather than one per
+  namespace (the previous layout is still read)
+- Replaced the `gql` dependency with plain `requests`, which allows the
+  multipart uploads and the error handling both API versions need; added
+  `PyYAML`, dropped `vcrpy`, and moved `pytest`/`responses` to a `dev` extra
+- Requires Python 3.11 or newer (was documented as 3.9)
 
 ## [0.9.0] - 2025-11-10
 

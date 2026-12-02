@@ -1,0 +1,195 @@
+"""End-to-end tests over an export directory: transform, re-run, select, import.
+
+These exercise the behaviour that matters for running the tool more than once
+over the same export, with no MediaWiki and no Wiki.js involved.
+"""
+
+import pytest
+
+from src.lib.frontmatter import dumps as frontmatter_dumps, loads as frontmatter_loads
+from src.lib.manifest import ExportManifest, ImageRecord, content_hash
+from src.lib.storage_manager import StorageManager
+from src.lib.transform_runner import bootstrap_manifest, transform_export
+
+pandoc = pytest.importorskip('pypandoc')
+
+try:
+    pandoc.get_pandoc_version()
+except (OSError, ImportError):                      # pragma: no cover
+    pytest.skip('Pandoc is not installed', allow_module_level=True)
+
+
+WIKITEXT_HUB = """'''Settore Basi Dati''' - indice del settore.
+
+== Pagine ==
+* [[Anagrafe Studenti]]
+* [[Chiavi ssh private/public]]
+
+[[Category:Basi Dati]]
+"""
+
+WIKITEXT_PAGE = """Dati degli studenti.
+
+[[File:Stud internazionali.jpg|thumb|300px|Studenti internazionali]]
+
+Torna a [[Settore Basi Dati]].
+"""
+
+
+@pytest.fixture
+def legacy_export(export_dir):
+    """An export with raw wikitext, no manifest and no front matter."""
+    main = export_dir / 'Main'
+    main.mkdir()
+    (main / 'Settore Basi Dati.md').write_text(WIKITEXT_HUB, encoding='utf-8')
+    (main / 'Anagrafe Studenti.md').write_text(WIKITEXT_PAGE, encoding='utf-8')
+    (main / 'Chiavi ssh private-public.md').write_text('Chiavi.\n', encoding='utf-8')
+
+    storage = StorageManager(export_dir)
+    (storage.create_images_dir() / 'stud-internazionali.jpg').write_bytes(b'\xff\xd8jpeg')
+
+    manifest = ExportManifest.load_or_new(export_dir)
+    manifest.put_image(ImageRecord(original_filename='Stud internazionali.jpg',
+                                   exported_filename='stud-internazionali.jpg',
+                                   file='images/stud-internazionali.jpg',
+                                   status='downloaded',
+                                   pages=['Anagrafe Studenti']))
+    return storage, manifest
+
+
+def test_a_legacy_export_is_indexed_then_transformed(legacy_export, config, caplog):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    added = bootstrap_manifest(storage, manifest, config, logger)
+    assert added == 3
+
+    succeeded, failed, _ = transform_export(storage, manifest, config, logger)
+    assert (succeeded, failed) == (3, 0)
+
+    hub = (storage.base_dir / 'Main' / 'Settore Basi Dati.md').read_text(encoding='utf-8')
+    meta, body = frontmatter_loads(hub)
+
+    # Internal links resolved against the other exported pages
+    assert '[Anagrafe Studenti](/anagrafe-studenti)' in body
+    # A title with a slash resolves through its sanitized filename
+    assert '(/chiavi-ssh-private-public)' in body
+    # Categories became tags and left the body
+    assert meta['tags'] == ['basi-dati']
+    assert 'Category' not in body
+    assert meta['content_format'] == 'markdown'
+
+
+def test_images_point_at_the_wikijs_asset_path(legacy_export, config):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    transform_export(storage, manifest, config, logger)
+
+    _, body = frontmatter_loads(
+        (storage.base_dir / 'Main' / 'Anagrafe Studenti.md').read_text(encoding='utf-8')
+    )
+
+    assert '![Studenti internazionali](/mediawiki/stud-internazionali.jpg)' in body
+
+
+def test_transforming_twice_is_a_no_op(legacy_export, config):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    transform_export(storage, manifest, config, logger)
+    first = (storage.base_dir / 'Main' / 'Settore Basi Dati.md').read_text(encoding='utf-8')
+
+    succeeded, failed, skipped = transform_export(storage, manifest, config, logger)
+
+    assert (succeeded, failed) == (0, 0)
+    assert skipped == 3
+    assert (storage.base_dir / 'Main' / 'Settore Basi Dati.md').read_text(
+        encoding='utf-8') == first
+
+
+def test_force_re_transforms_and_invalidates_the_import_hash(legacy_export, config):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    transform_export(storage, manifest, config, logger)
+
+    record = manifest.page_by_file('Main/Settore Basi Dati.md')
+    record.imported_hash = 'stale'
+
+    transform_export(storage, manifest, config, logger, force=True)
+
+    # The content may have been rewritten, so the previous import no longer counts.
+    assert record.imported_hash is None
+
+
+def test_unchanged_pages_are_detectable_between_imports(legacy_export, config):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    transform_export(storage, manifest, config, logger)
+
+    path = storage.base_dir / 'Main' / 'Anagrafe Studenti.md'
+    _, body = frontmatter_loads(path.read_text(encoding='utf-8'))
+    record = manifest.page_by_file('Main/Anagrafe Studenti.md')
+
+    # Simulate a first import.
+    record.imported_hash = content_hash(body)
+
+    # Nothing changed on disk: the hash still matches.
+    _, body_again = frontmatter_loads(path.read_text(encoding='utf-8'))
+    assert content_hash(body_again) == record.imported_hash
+
+    # Editing the page makes it differ again.
+    meta, body_again = frontmatter_loads(path.read_text(encoding='utf-8'))
+    path.write_text(frontmatter_dumps(meta, body_again + '\nAggiunta.\n'), encoding='utf-8')
+    _, edited = frontmatter_loads(path.read_text(encoding='utf-8'))
+    assert content_hash(edited) != record.imported_hash
+
+
+def test_hand_edited_front_matter_wins_over_the_derived_values(legacy_export, config):
+    storage, manifest = legacy_export
+    import logging
+    logger = logging.getLogger('test')
+
+    path = storage.base_dir / 'Main' / 'Anagrafe Studenti.md'
+    path.write_text(
+        frontmatter_dumps(
+            {'title': 'Anagrafe degli Studenti', 'wikijs_path': 'db/anagrafe',
+             'tags': ['scelto-a-mano'], 'content_format': 'wikitext'},
+            WIKITEXT_PAGE,
+        ),
+        encoding='utf-8',
+    )
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    record = manifest.page_by_file('Main/Anagrafe Studenti.md')
+
+    assert record.title == 'Anagrafe degli Studenti'
+    assert record.wikijs_path == 'db/anagrafe'
+    assert record.tags == ['scelto-a-mano']
+
+
+def test_a_path_prefix_is_applied_to_every_generated_link(legacy_export, config):
+    storage, manifest = legacy_export
+    config.wikijs_path_prefix = 'mediawiki'
+    import logging
+    logger = logging.getLogger('test')
+
+    bootstrap_manifest(storage, manifest, config, logger)
+    transform_export(storage, manifest, config, logger)
+
+    _, body = frontmatter_loads(
+        (storage.base_dir / 'Main' / 'Settore Basi Dati.md').read_text(encoding='utf-8')
+    )
+
+    assert '(/mediawiki/anagrafe-studenti)' in body

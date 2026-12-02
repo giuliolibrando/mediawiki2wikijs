@@ -1,518 +1,834 @@
 #!/usr/bin/env python3
-"""Import command-line interface for MediaWiki to Wiki.js migration tool.
+"""Import command-line interface for the MediaWiki to Wiki.js migration tool.
 
-This script imports transformed content into Wiki.js, including pages and images.
-Supports resumable operations via checkpoints, dry-run mode, and collision handling.
+Imports an export directory into Wiki.js. Works against both Wiki.js 2.x and
+Wiki.js 3.x: the API version is probed on connect, or pinned with
+``WIKIJS_API_VERSION``.
+
+The import is designed to be run more than once over the same export:
+
+* images are uploaded before the pages, so the links resolve immediately
+* an existing page is updated only when its content actually changed
+  (tracked in ``export_manifest.json``), unless ``--force`` is given
+* ``--resume`` continues an interrupted run from its checkpoint
+
+Part of an export can be imported on its own, which is how one MediaWiki
+holding several sections is spread over several Wiki.js sites::
+
+    # the "Settore Basi Dati" section into its own site
+    import_wikijs.py --filter-linked-from "Settore Basi Dati" \
+        --site-hostname basidati.wiki.example.it
+
+    # the "Settore WiFi" section into another one
+    import_wikijs.py --filter-linked-from "Settore WiFi" \
+        --site-hostname wifi.wiki.example.it
+
+See ``--help`` for the other selectors (by title, namespace, tag or path).
 """
 
 import argparse
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Dict, Optional, Tuple
 
 from src.lib.config import load_config
+from src.lib.frontmatter import loads as frontmatter_loads
 from src.lib.logger import setup_logger, CSVErrorLogger
+from src.lib.manifest import ExportManifest, ImageRecord, PageRecord, content_hash
+from src.lib.selection import PageSelector, SelectionCriteria, add_selection_arguments
+from src.lib.slugify import wikijs_path
 from src.lib.storage_manager import StorageManager
-from src.lib.wikijs_client import WikiJsClient
-from src.models import WikiPage, ImageAsset, Checkpoint, MigrationReport
+from src.lib.transform_runner import bootstrap_manifest
+from src.lib.wikijs_client import (
+    BaseWikiJsClient,
+    WikiJsAuthError,
+    WikiJsError,
+    create_wikijs_client,
+)
+from src.models import Checkpoint, MigrationReport, WikiPage
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse command-line arguments.
-
-    Returns:
-        Parsed arguments namespace
-    """
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description='Import content to Wiki.js from MediaWiki export',
+        description='Import a MediaWiki export into Wiki.js (2.x or 3.x)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Import with default settings (from .env)
-  python import_wikijs.py
+  # Import with the settings from .env
+  uv run python import_wikijs.py
 
-  # Import from custom export directory
-  python import_wikijs.py --source /path/to/export
+  # Import a specific export directory
+  uv run python import_wikijs.py --source ./export_output
 
-  # Dry-run to see what would be imported
-  python import_wikijs.py --dry-run
+  # See what would happen, without touching Wiki.js
+  uv run python import_wikijs.py --dry-run
 
-  # Skip existing pages (don't update)
-  python import_wikijs.py --skip-existing
+  # Pin the API version instead of probing it
+  uv run python import_wikijs.py --api-version 3
 
-  # Force update existing pages
-  python import_wikijs.py --force
+  # Re-import everything, overwriting the pages in Wiki.js
+  uv run python import_wikijs.py --force
 
-  # Resume from checkpoint
-  python import_wikijs.py --resume
+  # Resume an interrupted import
+  uv run python import_wikijs.py --resume
 
-  # Verbose logging
-  python import_wikijs.py --verbose
+  # Pages only / images only
+  uv run python import_wikijs.py --skip-images
+  uv run python import_wikijs.py --images-only
+
+  # Import one section only, into the Wiki.js site served on that hostname
+  uv run python import_wikijs.py \\
+      --filter-linked-from "Settore Basi Dati" \\
+      --site-hostname basidati.wiki.example.it
+
+  # List what a selection covers, without importing it
+  uv run python import_wikijs.py --filter-tag reti --list-selection
         """
     )
 
-    # Source options
     parser.add_argument(
-        '--source',
-        type=str,
-        help='Export source directory (overrides .env EXPORT_DIR)'
+        '--source', type=str,
+        help='Export directory to import (overrides EXPORT_DIR)'
+    )
+    parser.add_argument(
+        '--env-file', type=str,
+        help='Path to the .env file to load (default: ./.env)'
     )
 
-    # Collision handling
+    parser.add_argument(
+        '--api-version', choices=['auto', '2', '3'],
+        help='Wiki.js API version (overrides WIKIJS_API_VERSION)'
+    )
+    parser.add_argument(
+        '--site-id', type=str,
+        help='Wiki.js 3.x target site UUID (overrides WIKIJS_SITE_ID)'
+    )
+    parser.add_argument(
+        '--site-hostname', type=str,
+        help='Wiki.js 3.x target site, selected by hostname instead of UUID'
+    )
+    parser.add_argument(
+        '--graphql-path', type=str,
+        help='GraphQL endpoint path (default: /graphql on Wiki.js 2, '
+             '/_graphql on Wiki.js 3)'
+    )
+    parser.add_argument(
+        '--locale', type=str,
+        help='Wiki.js locale for the imported pages (overrides WIKIJS_LOCALE)'
+    )
+    parser.add_argument(
+        '--path-prefix', type=str,
+        help='Prefix for every imported page path (overrides WIKIJS_PATH_PREFIX)'
+    )
+    parser.add_argument(
+        '--asset-folder', type=str,
+        help='Wiki.js asset folder for the images (overrides WIKIJS_ASSET_FOLDER)'
+    )
+
     collision_group = parser.add_mutually_exclusive_group()
     collision_group.add_argument(
-        '--skip-existing',
-        action='store_true',
-        help='Skip pages that already exist (default behavior)'
+        '--skip-existing', action='store_true',
+        help='Never touch a page that already exists in Wiki.js'
     )
     collision_group.add_argument(
-        '--force',
-        action='store_true',
-        help='Update existing pages instead of skipping'
+        '--force', action='store_true',
+        help='Update existing pages even when the content is unchanged'
     )
 
-    # Checkpoint options
     parser.add_argument(
-        '--resume',
-        action='store_true',
-        help='Resume from last checkpoint'
+        '--resume', action='store_true',
+        help='Resume from the last import checkpoint'
     )
     parser.add_argument(
-        '--checkpoint-frequency',
-        type=int,
-        help='Save checkpoint every N pages (overrides .env)'
+        '--checkpoint-frequency', type=int,
+        help='Save a checkpoint every N pages (overrides CHECKPOINT_FREQUENCY)'
     )
 
-    # Operational options
     parser.add_argument(
-        '--dry-run',
-        action='store_true',
-        help='Show what would be imported without making changes'
+        '--dry-run', action='store_true',
+        help='Show what would be imported without changing Wiki.js'
+    )
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument(
+        '--skip-images', action='store_true',
+        help='Import the pages only'
+    )
+    scope_group.add_argument(
+        '--images-only', action='store_true',
+        help='Upload the images only'
     )
     parser.add_argument(
-        '--skip-images',
-        action='store_true',
-        help='Skip image uploads'
-    )
-    parser.add_argument(
-        '--limit',
-        type=int,
-        help='Limit number of pages to import'
+        '--limit', type=int,
+        help='Import at most N pages'
     )
 
-    # Logging options
     parser.add_argument(
-        '--verbose',
-        action='store_true',
-        help='Enable verbose logging (DEBUG level)'
+        '--verbose', '-v', action='store_true',
+        help='Shorthand for --log-level DEBUG'
     )
     parser.add_argument(
-        '--log-level',
-        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
-        help='Logging level (overrides .env)'
+        '--log-level', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+        help='Logging level (overrides LOG_LEVEL)'
+    )
+
+    add_selection_arguments(parser)
+    parser.add_argument(
+        '--list-selection', action='store_true',
+        help='Print the selected pages and exit, without contacting Wiki.js'
+    )
+    parser.add_argument(
+        '--list-sites', action='store_true',
+        help='Print the Wiki.js sites (id and hostname) and exit; use one of '
+             'the ids with --site-id'
     )
 
     return parser.parse_args()
 
 
-def load_page_from_file(file_path: Path, logger) -> Optional[WikiPage]:
-    """Load a WikiPage from a markdown file.
+def load_page_from_file(
+    file_path: Path,
+    storage: StorageManager,
+    manifest: ExportManifest,
+    path_prefix: str,
+    include_namespace: bool,
+    logger,
+) -> Optional[WikiPage]:
+    """Build a :class:`WikiPage` from an exported markdown file.
 
-    Args:
-        file_path: Path to markdown file
-        logger: Logger instance
+    Metadata is taken from the file's YAML front matter, falling back to the
+    manifest and finally to the file name, so hand-written files and exports
+    produced by older versions both import correctly.
 
     Returns:
-        WikiPage object or None if loading fails
+        The page, or None if the file cannot be read.
     """
     try:
-        # Read markdown content
-        content = file_path.read_text(encoding='utf-8')
+        relative = storage.relative(file_path)
+        metadata, body = frontmatter_loads(file_path.read_text(encoding='utf-8'))
+        record = manifest.page_by_file(relative)
 
-        # Extract metadata from filename/path
-        title = file_path.stem  # Remove .md extension
-        namespace = file_path.parent.name
-
-        # Create WikiPage object
-        page = WikiPage(
-            id=str(hash(str(file_path))),  # Generate ID from path
-            title=title,
-            namespace=namespace,
-            content=content
+        title = (
+            metadata.get('title')
+            or (record.title if record else None)
+            or file_path.stem
+        )
+        namespace = (
+            metadata.get('namespace')
+            or (record.namespace if record else None)
+            or (file_path.parent.name if file_path.parent != storage.base_dir else 'Main')
+        )
+        target_path = (
+            metadata.get('wikijs_path')
+            or (record.wikijs_path if record else None)
+            or wikijs_path(
+                title,
+                namespace=namespace,
+                prefix=path_prefix,
+                include_namespace=include_namespace,
+            )
         )
 
-        return page
+        tags = metadata.get('tags') or (record.tags if record else []) or []
+        if isinstance(tags, str):
+            tags = [tags]
 
-    except Exception as e:
-        logger.error(f"Error loading page from '{file_path}': {e}")
+        return WikiPage(
+            id=relative,                      # stable across runs, unlike hash()
+            title=str(title),
+            namespace=str(namespace),
+            content=body,
+            url=str(metadata.get('source_url') or (record.source_url if record else '') or ''),
+            categories=[str(tag) for tag in tags],
+            path=str(target_path).strip('/'),
+            content_format=str(metadata.get('content_format') or 'markdown'),
+            source_file=relative,
+            revision_id=metadata.get('revision_id'),
+        )
+
+    except OSError as exc:
+        logger.error(f"Error reading '{file_path}': {exc}")
         return None
 
 
 def import_page(
-    client: WikiJsClient,
+    client: BaseWikiJsClient,
     page: WikiPage,
+    existing: Optional[Dict],
     force: bool,
+    skip_existing: bool,
     dry_run: bool,
-    logger
-) -> tuple[bool, str]:
-    """Import a single page to Wiki.js.
-
-    Args:
-        client: Wiki.js API client
-        page: WikiPage object to import
-        force: Whether to update existing pages
-        dry_run: Whether this is a dry-run
-        logger: Logger instance
+    record: Optional[PageRecord],
+    locale: str,
+    editor: str,
+    logger,
+) -> Tuple[bool, str, Optional[str]]:
+    """Create or update one page in Wiki.js.
 
     Returns:
-        Tuple of (success: bool, status: str)
-        Status can be: 'created', 'updated', 'skipped', 'failed'
+        Tuple of (success, status, wikijs page id). Status is one of
+        'created', 'updated', 'skipped', 'unchanged', 'dry-run', 'failed'.
     """
+    description = f"Migrated from MediaWiki: {page.title}"
+    new_hash = content_hash(page.content)
+
     try:
-        # Generate path from title if not set
-        if not page.path:
-            from src.lib.content_transformer import ContentTransformer
-            transformer = ContentTransformer()
-            page.path = transformer.normalize_page_title(page.title)
-
-        if dry_run:
-            logger.info(f"[DRY-RUN] Would import: {page.title} at /{page.path}")
-            return True, 'dry-run'
-
-        # Check if page already exists
-        existing = client.get_page_by_path(page.path)
-
         if existing:
-            if force:
-                # Update existing page
-                logger.info(f"Updating existing page: {page.title}")
-                result = client.update_page(
-                    page_id=existing['id'],
-                    content=page.content,
-                    description=f"Migrated from MediaWiki: {page.title}",
-                    path=page.path,
-                    title=page.title,
-                    tags=page.categories or []
-                )
+            page_id = existing.get('id')
 
-                if result['responseResult']['succeeded']:
-                    logger.info(f"Successfully updated: {page.title}")
-                    return True, 'updated'
-                else:
-                    error_msg = result['responseResult'].get('message', 'Unknown error')
-                    logger.error(f"Failed to update '{page.title}': {error_msg}")
-                    return False, 'failed'
-            else:
-                # Skip existing page
-                logger.info(f"Skipping existing page: {page.title}")
-                return True, 'skipped'
-        else:
-            # Create new page
-            logger.info(f"Creating new page: {page.title}")
-            result = client.create_page(
+            if skip_existing:
+                logger.info(f"Exists, skipping: {page.title} (/{page.path})")
+                return True, 'skipped', str(page_id) if page_id else None
+
+            # Unchanged since the last import: nothing to push.
+            if not force and record and record.imported_hash == new_hash:
+                logger.info(f"Unchanged, skipping: {page.title} (/{page.path})")
+                return True, 'unchanged', str(page_id) if page_id else None
+
+            if dry_run:
+                logger.info(f"[DRY-RUN] Would update: {page.title} (/{page.path})")
+                return True, 'dry-run', str(page_id) if page_id else None
+
+            logger.info(f"Updating: {page.title} (/{page.path})")
+            result = client.update_page(
+                page_id=page_id,
                 content=page.content,
-                description=f"Migrated from MediaWiki: {page.title}",
+                description=description,
                 path=page.path,
                 title=page.title,
-                tags=page.categories or []
+                tags=page.categories or [],
+                locale=locale,
+                editor=editor,
             )
 
-            if result['responseResult']['succeeded']:
-                logger.info(f"Successfully created: {page.title}")
+            if result.succeeded:
+                return True, 'updated', result.page_id or (str(page_id) if page_id else None)
 
-                # Store Wiki.js page ID
-                if 'page' in result and result['page']:
-                    page.wikijs_id = str(result['page']['id'])
+            logger.error(f"Failed to update '{page.title}': {result.message}")
+            return False, 'failed', None
 
-                return True, 'created'
-            else:
-                error_code = result['responseResult'].get('errorCode', 0)
-                error_msg = result['responseResult'].get('message', 'Unknown error')
-
-                # Check for collision error (error code 1001)
-                if error_code == 1001:
-                    logger.warning(f"Page collision for '{page.title}': {error_msg}")
-                    return True, 'skipped'
-                else:
-                    logger.error(f"Failed to create '{page.title}': {error_msg}")
-                    return False, 'failed'
-
-    except Exception as e:
-        logger.error(f"Error importing page '{page.title}': {e}")
-        return False, 'failed'
-
-
-def import_image(
-    client: WikiJsClient,
-    image_path: Path,
-    folder_id: Optional[int],
-    dry_run: bool,
-    logger
-) -> bool:
-    """Import a single image to Wiki.js.
-
-    Args:
-        client: Wiki.js API client
-        image_path: Path to image file
-        folder_id: Target folder ID (optional)
-        dry_run: Whether this is a dry-run
-        logger: Logger instance
-
-    Returns:
-        True if import succeeds, False otherwise
-    """
-    try:
         if dry_run:
-            logger.info(f"[DRY-RUN] Would upload: {image_path.name}")
-            return True
+            logger.info(f"[DRY-RUN] Would create: {page.title} (/{page.path})")
+            return True, 'dry-run', None
 
-        logger.debug(f"Uploading image: {image_path.name}")
-
-        result = client.upload_asset(
-            file_path=str(image_path),
-            folder_id=folder_id
+        logger.info(f"Creating: {page.title} (/{page.path})")
+        result = client.create_page(
+            content=page.content,
+            description=description,
+            path=page.path,
+            title=page.title,
+            tags=page.categories or [],
+            locale=locale,
+            editor=editor,
         )
 
-        if result.get('ok'):
-            logger.debug(f"Successfully uploaded: {image_path.name}")
-            return True
-        else:
-            error_msg = result.get('error', 'Unknown error')
-            logger.warning(f"Failed to upload '{image_path.name}': {error_msg}")
-            return False
+        if result.succeeded:
+            return True, 'created', result.page_id
 
-    except Exception as e:
-        logger.error(f"Error uploading image '{image_path.name}': {e}")
-        return False
+        if result.is_duplicate:
+            # Another page already occupies the path (different locale, casing,
+            # or a page created outside this tool).
+            logger.warning(
+                f"Path /{page.path} is already taken in Wiki.js, skipping '{page.title}': "
+                f"{result.message}"
+            )
+            return True, 'skipped', None
+
+        logger.error(f"Failed to create '{page.title}': {result.message}")
+        return False, 'failed', None
+
+    except WikiJsAuthError:
+        raise
+    except WikiJsError as exc:
+        logger.error(f"Error importing '{page.title}': {exc}")
+        return False, 'failed', None
+
+
+def import_images(
+    client: BaseWikiJsClient,
+    storage: StorageManager,
+    manifest: ExportManifest,
+    asset_folder: str,
+    force: bool,
+    dry_run: bool,
+    error_logger: CSVErrorLogger,
+    logger,
+    only: Optional[set] = None,
+) -> Tuple[int, int, int]:
+    """Upload the exported images to Wiki.js.
+
+    Args:
+        client: Connected Wiki.js client
+        storage: Export directory
+        manifest: Export manifest (updated in place)
+        asset_folder: Target Wiki.js asset folder
+        force: Re-upload files already marked as uploaded
+        dry_run: Do not upload anything
+        error_logger: CSV error log
+        logger: Logger
+        only: Exported filenames to upload; None uploads every image
+
+    Returns:
+        Tuple of (uploaded, skipped, failed).
+    """
+    logger.info("")
+    logger.info("=" * 78)
+    logger.info("IMAGES")
+    logger.info("=" * 78)
+
+    image_files = storage.list_images()
+
+    if only is not None:
+        before = len(image_files)
+        image_files = [f for f in image_files if f.name in only]
+        logger.info(
+            f"Restricted to the {len(image_files)} image(s) used by the selected "
+            f"pages (of {before})"
+        )
+
+    if not image_files:
+        logger.info("No image to upload")
+        return 0, 0, 0
+
+    by_filename = {
+        record.exported_filename: record
+        for record in manifest.images.values()
+        if record.exported_filename
+    }
+
+    logger.info(
+        f"Uploading {len(image_files)} file(s) to "
+        f"{'/' + asset_folder if asset_folder else 'the asset root'}"
+    )
+
+    uploaded = skipped = failed = 0
+
+    for index, image_file in enumerate(sorted(image_files), start=1):
+        record = by_filename.get(image_file.name)
+
+        if record and record.uploaded_at and not force:
+            logger.debug(f"[{index}/{len(image_files)}] Already uploaded: {image_file.name}")
+            skipped += 1
+            continue
+
+        if dry_run:
+            logger.info(f"[{index}/{len(image_files)}] [DRY-RUN] Would upload: {image_file.name}")
+            skipped += 1
+            continue
+
+        logger.info(f"[{index}/{len(image_files)}] Uploading: {image_file.name}")
+
+        try:
+            result = client.upload_asset(str(image_file), folder=asset_folder or None)
+        except WikiJsAuthError:
+            raise
+        except (WikiJsError, FileNotFoundError) as exc:
+            logger.error(f"Upload failed for '{image_file.name}': {exc}")
+            error_logger.log_image_error(str(image_file), 'upload_failed', str(exc))
+            failed += 1
+            continue
+
+        if result.succeeded:
+            uploaded += 1
+            target = record or ImageRecord(
+                original_filename=image_file.name,
+                exported_filename=image_file.name,
+                file=storage.relative(image_file),
+            )
+            target.wikijs_path = result.path or client.asset_url(image_file.name, asset_folder or None)
+            target.uploaded_at = datetime.now().isoformat(timespec='seconds')
+            manifest.put_image(target)
+        else:
+            logger.warning(f"Upload rejected for '{image_file.name}': {result.message}")
+            error_logger.log_image_error(str(image_file), 'upload_failed', result.message)
+            failed += 1
+
+    logger.info(f"Images: {uploaded} uploaded, {skipped} skipped, {failed} failed")
+    return uploaded, skipped, failed
 
 
 def main():
-    """Main import function."""
-    # Parse arguments
+    """Entry point."""
     args = parse_arguments()
 
-    # Load configuration
-    config = load_config()
+    try:
+        # The import never talks to MediaWiki, so its settings stay optional.
+        config = load_config(args.env_file, require_mediawiki=False)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(2)
 
-    # Override config with command-line arguments
     if args.source:
-        config.export_dir = Path(args.source)
+        config.set_export_dir(args.source)
     if args.checkpoint_frequency:
         config.checkpoint_frequency = args.checkpoint_frequency
+    if args.api_version:
+        config.wikijs_api_version = args.api_version
+    if args.site_id:
+        config.wikijs_site_id = args.site_id
+    if args.graphql_path:
+        config.wikijs_graphql_path = args.graphql_path
+    if args.locale:
+        config.wikijs_locale = args.locale
+    if args.path_prefix is not None:
+        config.wikijs_path_prefix = args.path_prefix.strip('/')
+    if args.asset_folder is not None:
+        config.wikijs_asset_folder = args.asset_folder.strip('/')
     if args.log_level:
         config.log_level = args.log_level
     elif args.verbose:
         config.log_level = 'DEBUG'
 
-    # Setup logging
     logger = setup_logger('import', level=config.log_level)
-    logger.info("=" * 80)
+    logger.info("=" * 78)
     logger.info("Wiki.js Import Tool")
-    logger.info("=" * 80)
+    logger.info("=" * 78)
+    logger.info(f"Target:      {config.wikijs_url}")
+    logger.info(f"Export dir:  {config.export_dir_path}")
+    logger.info(f"Locale:      {config.wikijs_locale}")
 
     if args.dry_run:
-        logger.info("DRY-RUN MODE: No changes will be made")
+        logger.info("DRY-RUN MODE: Wiki.js will not be modified")
 
-    # Validate export directory
-    if not config.export_dir.exists():
-        logger.error(f"Export directory not found: {config.export_dir}")
+    if not config.export_dir_path.exists():
+        logger.error(f"Export directory not found: {config.export_dir_path}")
+        logger.error("Run export.py first, or pass --source.")
         sys.exit(1)
 
-    # Initialize components
-    storage = StorageManager(config.export_dir)
-    error_logger = CSVErrorLogger(config.export_dir / 'import_errors.csv')
+    storage = StorageManager(config.export_dir_path)
+    manifest = ExportManifest.load_or_new(config.export_dir_path)
+    error_logger = CSVErrorLogger(config.export_dir_path / 'import_errors.csv')
 
-    # Initialize Wiki.js client
+    page_files = storage.list_pages()
+    if not page_files and not args.images_only:
+        logger.error(f"No markdown page found in {config.export_dir_path}")
+        sys.exit(1)
+
+    if not manifest.pages and page_files:
+        logger.warning(
+            "No export_manifest.json in this directory: page metadata will be read "
+            "from the files' front matter (or guessed from their names), and "
+            "unchanged-page detection is unavailable for this run."
+        )
+
+    # Index any file the manifest does not know about, so that selection and
+    # unchanged-detection work on exports made by older versions too.
+    if page_files:
+        bootstrap_manifest(storage, manifest, config, logger)
+
+    # --- page selection (one MediaWiki section -> one Wiki.js site) ---------
+    criteria = SelectionCriteria.from_args(args)
+    selector = PageSelector(manifest, storage)
+    selected_images: Optional[set] = None
+
+    if not criteria.is_empty() or criteria.exclude_title_patterns:
+        logger.info(f"Selection: {criteria.describe()}")
+
+        try:
+            selected_records = selector.select(criteria)
+        except re.error as exc:
+            logger.error(f"Invalid regular expression in a filter: {exc}")
+            sys.exit(2)
+        except FileNotFoundError as exc:
+            logger.error(f"Filter list file not found: {exc}")
+            sys.exit(2)
+
+        if not selected_records:
+            logger.error(
+                "The selection matched no page. Check the filters against the "
+                "titles in export_manifest.json, or run with --list-selection."
+            )
+            sys.exit(1)
+
+        selected_files = {record.file for record in selected_records}
+        before = len(page_files)
+        page_files = [f for f in page_files if storage.relative(f) in selected_files]
+        selected_images = selector.images_for(selected_records)
+
+        logger.info(
+            f"Selected {len(page_files)} of {before} page(s) and "
+            f"{len(selected_images)} image(s)"
+        )
+
+        if args.list_selection:
+            logger.info("")
+            for record in selected_records:
+                logger.info(f"  {record.title}  ->  /{record.wikijs_path}")
+            logger.info("")
+            logger.info(f"{len(selected_records)} page(s) selected; nothing was imported.")
+            sys.exit(0)
+
+    elif args.list_selection:
+        logger.info("No filter given: every exported page would be imported")
+        for record in sorted(manifest.pages.values(), key=lambda r: r.key()):
+            logger.info(f"  {record.title}  ->  /{record.wikijs_path}")
+        logger.info(f"{len(manifest.pages)} page(s) in the export; nothing was imported.")
+        sys.exit(0)
+
+    selected_relative = {storage.relative(f) for f in page_files}
+    untransformed = [
+        record for record in manifest.pages.values()
+        if record.content_format == 'wikitext' and record.file in selected_relative
+    ]
+    if untransformed:
+        logger.warning(
+            f"{len(untransformed)} page(s) are still raw wikitext. Run "
+            f"'uv run python transform.py' first, or they will be imported as-is."
+        )
+
     logger.info("Connecting to Wiki.js...")
-    client = WikiJsClient(
-        url=config.wikijs_url,
-        api_key=config.wikijs_api_key
-    )
+    try:
+        client = create_wikijs_client(
+            url=config.wikijs_url,
+            api_key=config.wikijs_api_key,
+            api_version=config.wikijs_api_version,
+            verify_ssl=config.verify_ssl,
+            timeout=config.request_timeout,
+            locale=config.wikijs_locale,
+            site_id=config.wikijs_site_id,
+            site_hostname=args.site_hostname,
+            graphql_path=config.wikijs_graphql_path,
+        )
+    except WikiJsAuthError as exc:
+        logger.error(str(exc))
+        sys.exit(1)
+    except (WikiJsError, ValueError) as exc:
+        logger.error(f"Cannot connect to Wiki.js: {exc}")
+        sys.exit(1)
 
-    # Load or create checkpoint
+    logger.info(f"Wiki.js API: v{client.api_version} at {client.graphql_path}")
+
+    if args.list_sites:
+        try:
+            sites = client.list_sites()
+        except WikiJsError as exc:
+            logger.error(f"Could not list the sites: {exc}")
+            sys.exit(1)
+
+        logger.info("")
+        logger.info(f"{len(sites)} site(s) on this server:")
+        for site in sites:
+            marker = ' <- default target' if str(site.get('id')) == str(
+                getattr(client, 'site_id', None)
+            ) else ''
+            state = '' if site.get('isEnabled', True) else ' [disabled]'
+            logger.info(
+                f"  {site.get('hostname')}  id={site.get('id')}  "
+                f"\"{site.get('title')}\"{state}{marker}"
+            )
+        logger.info("")
+        logger.info("Pass --site-id <id> (or --site-hostname <hostname>) to choose "
+                    "where the pages go. Nothing was imported.")
+        sys.exit(0)
+
     checkpoint: Optional[Checkpoint] = None
     if args.resume:
-        checkpoint = storage.load_checkpoint()
+        checkpoint = storage.load_checkpoint('import')
         if checkpoint:
-            logger.info(f"Resuming from checkpoint: {checkpoint.pages_processed} pages processed")
-        else:
-            logger.warning("No checkpoint found, starting fresh import")
-            checkpoint = Checkpoint.create_new()
-    else:
-        checkpoint = Checkpoint.create_new()
-
-    # Get pages to import
-    page_files = storage.list_pages()
-
-    if not page_files:
-        logger.warning("No pages found to import")
-        sys.exit(0)
-
-    logger.info(f"Found {len(page_files)} pages in export directory")
-
-    # Filter already processed pages if resuming
-    if args.resume and checkpoint:
-        original_count = len(page_files)
-        page_files = [
-            p for p in page_files
-            if not checkpoint.should_skip(str(hash(str(p))))
-        ]
-        skipped = original_count - len(page_files)
-        if skipped > 0:
-            logger.info(f"Skipping {skipped} already processed pages")
-
-    # Apply limit if specified
-    if args.limit and len(page_files) > args.limit:
-        page_files = page_files[:args.limit]
-        logger.info(f"Limited to {args.limit} pages")
-
-    # Initialize migration report
-    report = MigrationReport.create()
-
-    # Import each page
-    logger.info(f"Importing {len(page_files)} pages...")
-    logger.info("")
-
-    pages_created = 0
-    pages_updated = 0
-    pages_skipped = 0
-    pages_failed = 0
-
-    try:
-        for idx, page_file in enumerate(page_files, start=1):
-            logger.info(f"[{idx}/{len(page_files)}] Processing: {page_file.name}")
-
-            # Load page from file
-            page = load_page_from_file(page_file, logger)
-
-            if not page:
-                pages_failed += 1
-                report.add_error(str(page_file), 'load_failed', 'Failed to load page from file')
-                continue
-
-            # Import page
-            success, status = import_page(
-                client=client,
-                page=page,
-                force=args.force,
-                dry_run=args.dry_run,
-                logger=logger
+            logger.info(
+                f"Resuming import: {checkpoint.pages_processed} page(s) already processed"
             )
+        else:
+            logger.warning("No import checkpoint found; starting a fresh import")
+    if checkpoint is None:
+        checkpoint = Checkpoint.create_new('import', config.to_dict())
 
-            if success:
-                if status == 'created':
-                    pages_created += 1
-                elif status == 'updated':
-                    pages_updated += 1
-                elif status == 'skipped':
-                    pages_skipped += 1
+    images_uploaded = images_skipped = images_failed = 0
 
-                checkpoint.mark_page_processed(page.id, page.title)
-            else:
-                pages_failed += 1
-                report.add_error(page.title, 'import_failed', f'Failed to import page (status: {status})')
-
-            # Save checkpoint periodically
-            if not args.dry_run and idx % config.checkpoint_frequency == 0:
-                storage.save_checkpoint(checkpoint)
-                logger.info(f"Checkpoint saved ({checkpoint.pages_processed} pages)")
-
-            logger.info("")
-
-    except KeyboardInterrupt:
-        logger.warning("Import interrupted by user")
-        if not args.dry_run:
-            storage.save_checkpoint(checkpoint)
-            logger.info("Checkpoint saved")
-        sys.exit(130)
-
-    # Import images if not skipped
+    # Images go first so that the pages' links resolve as soon as they appear.
     if not args.skip_images:
-        logger.info("")
-        logger.info("=" * 80)
-        logger.info("IMPORTING IMAGES")
-        logger.info("=" * 80)
-
-        image_files = storage.list_images()
-        logger.info(f"Found {len(image_files)} images to upload")
-
-        # Get asset folders (optional)
-        folder_id = None
         try:
-            folders = client.get_asset_folders()
-            if folders:
-                logger.info(f"Found {len(folders)} asset folders")
-        except Exception as e:
-            logger.warning(f"Could not retrieve asset folders: {e}")
+            images_uploaded, images_skipped, images_failed = import_images(
+                client, storage, manifest, config.wikijs_asset_folder,
+                args.force, args.dry_run, error_logger, logger,
+                only=selected_images,
+            )
+        except WikiJsAuthError as exc:
+            logger.error(str(exc))
+            sys.exit(1)
+        if not args.dry_run:
+            manifest.save()
 
-        images_success = 0
-        images_failed = 0
+    pages_created = pages_updated = pages_skipped = pages_unchanged = pages_failed = 0
+    report = MigrationReport(
+        operation='import',
+        start_time=datetime.now(),
+        status='in_progress',
+        pages_total=0,
+    )
 
-        for idx, image_file in enumerate(image_files, start=1):
-            logger.info(f"[{idx}/{len(image_files)}] Uploading: {image_file.name}")
+    if not args.images_only:
+        if args.resume:
+            before = len(page_files)
+            page_files = [
+                f for f in page_files if not checkpoint.should_skip(storage.relative(f))
+            ]
+            if before - len(page_files):
+                logger.info(f"Skipping {before - len(page_files)} page(s) already processed")
 
-            if import_image(client, image_file, folder_id, args.dry_run, logger):
-                images_success += 1
-            else:
-                images_failed += 1
-                error_logger.log_image_error(
-                    str(image_file),
-                    'upload_failed',
-                    'Failed to upload image'
+        if args.limit and len(page_files) > args.limit:
+            page_files = page_files[:args.limit]
+            logger.info(f"Limited to {args.limit} page(s)")
+
+        report.pages_total = len(page_files)
+
+        logger.info("")
+        logger.info("=" * 78)
+        logger.info("PAGES")
+        logger.info("=" * 78)
+
+        # One bulk listing instead of a query per page: faster, and it cannot
+        # mistake a failed request for a missing page.
+        try:
+            existing_pages = client.build_page_index(locale=config.wikijs_locale)
+            logger.info(f"Wiki.js already holds {len(existing_pages)} page(s)")
+        except WikiJsAuthError as exc:
+            logger.error(str(exc))
+            sys.exit(1)
+        except WikiJsError as exc:
+            logger.warning(f"Could not list the existing pages ({exc}); falling back to "
+                           "a lookup per page")
+            existing_pages = None
+
+        logger.info(f"Importing {len(page_files)} page(s)...")
+
+        interrupted = False
+
+        try:
+            for index, page_file in enumerate(page_files, start=1):
+                logger.info(f"[{index}/{len(page_files)}] {page_file.name}")
+
+                page = load_page_from_file(
+                    page_file, storage, manifest,
+                    config.wikijs_path_prefix, config.include_namespace_in_path, logger,
                 )
 
-        report.images_uploaded_success = images_success
-        report.images_uploaded_failed = images_failed
+                if not page:
+                    pages_failed += 1
+                    report.add_error('', str(page_file), 'load_failed',
+                                     'Could not read the exported file')
+                    error_logger.log_error('', str(page_file), 'load_failed',
+                                           'Could not read the exported file')
+                    continue
 
-    # Complete report
-    report.pages_imported_success = pages_created + pages_updated
-    report.pages_imported_failed = pages_failed
+                record = manifest.page_by_file(page.source_file or '')
+
+                if existing_pages is not None:
+                    existing = existing_pages.get(page.path.strip('/').lower())
+                else:
+                    existing = client.get_page_by_path(page.path, locale=config.wikijs_locale)
+
+                success, status, wikijs_id = import_page(
+                    client=client,
+                    page=page,
+                    existing=existing,
+                    force=args.force,
+                    skip_existing=args.skip_existing,
+                    dry_run=args.dry_run,
+                    record=record,
+                    locale=config.wikijs_locale,
+                    editor=config.wikijs_editor,
+                    logger=logger,
+                )
+
+                if success:
+                    if status == 'created':
+                        pages_created += 1
+                    elif status == 'updated':
+                        pages_updated += 1
+                    elif status == 'unchanged':
+                        pages_unchanged += 1
+                    elif status == 'skipped':
+                        pages_skipped += 1
+
+                    checkpoint.mark_page_processed(page.id)
+
+                    if not args.dry_run and status in ('created', 'updated'):
+                        target = record or PageRecord(
+                            title=page.title,
+                            namespace=page.namespace,
+                            file=page.source_file or storage.relative(page_file),
+                            wikijs_path=page.path,
+                            tags=list(page.categories or []),
+                            content_format=page.content_format,
+                        )
+                        target.wikijs_id = wikijs_id or target.wikijs_id
+                        target.imported_hash = content_hash(page.content)
+                        target.imported_at = datetime.now().isoformat(timespec='seconds')
+                        manifest.put_page(target)
+                else:
+                    pages_failed += 1
+                    report.add_error(str(page.id), page.title, 'import_failed',
+                                     f'Import failed (status: {status})')
+                    error_logger.log_error(str(page.id), page.title, 'import_failed',
+                                           f'Import failed (status: {status})')
+
+                if not args.dry_run and index % config.checkpoint_frequency == 0:
+                    storage.save_checkpoint(checkpoint)
+                    manifest.save()
+                    logger.debug(f"Checkpoint saved ({checkpoint.pages_processed} pages)")
+
+        except KeyboardInterrupt:
+            interrupted = True
+            logger.warning("Import interrupted by the user")
+        except WikiJsAuthError as exc:
+            logger.error(str(exc))
+            interrupted = True
+
+        if not args.dry_run:
+            storage.save_checkpoint(checkpoint)
+            manifest.save()
+
+        if interrupted:
+            logger.info("Checkpoint saved; re-run with --resume to continue")
+            sys.exit(130)
+
+    report.pages_succeeded = pages_created + pages_updated
+    report.pages_skipped = pages_skipped + pages_unchanged
+    report.pages_failed = pages_failed
+    report.images_total = images_uploaded + images_skipped + images_failed
+    report.images_succeeded = images_uploaded
+    report.images_failed = images_failed
     report.complete()
 
-    # Final checkpoint save
-    if not args.dry_run:
-        storage.save_checkpoint(checkpoint)
-        logger.info("Final checkpoint saved")
+    if not args.dry_run and pages_failed == 0 and images_failed == 0:
+        storage.delete_checkpoint('import')
+        logger.debug("Import complete, checkpoint removed")
 
-    # Delete checkpoint if import is complete
-    if not args.dry_run and pages_failed == 0:
-        storage.delete_checkpoint()
-        logger.info("Import complete, checkpoint deleted")
-
-    # Print summary
     logger.info("")
-    logger.info("=" * 80)
+    logger.info("=" * 78)
     logger.info("IMPORT SUMMARY")
-    logger.info("=" * 80)
-    logger.info(f"Pages created: {pages_created}")
-    logger.info(f"Pages updated: {pages_updated}")
-    logger.info(f"Pages skipped: {pages_skipped}")
-    logger.info(f"Pages failed: {pages_failed}")
+    logger.info("=" * 78)
+    logger.info(f"Wiki.js API:      v{client.api_version}")
+    logger.info(f"Pages created:    {pages_created}")
+    logger.info(f"Pages updated:    {pages_updated}")
+    logger.info(f"Pages unchanged:  {pages_unchanged}")
+    logger.info(f"Pages skipped:    {pages_skipped}")
+    logger.info(f"Pages failed:     {pages_failed}")
 
     if not args.skip_images:
-        logger.info(f"Images uploaded: {report.images_uploaded_success}")
-        logger.info(f"Images failed: {report.images_uploaded_failed}")
+        logger.info(f"Images uploaded:  {images_uploaded}")
+        logger.info(f"Images skipped:   {images_skipped}")
+        logger.info(f"Images failed:    {images_failed}")
 
-    logger.info(f"Duration: {report.duration_seconds():.1f} seconds")
+    logger.info(f"Duration:         {report.duration_seconds():.1f}s")
 
     if report.errors:
-        logger.warning(f"Errors encountered: {len(report.errors)}")
-        logger.info(f"See {config.export_dir / 'import_errors.csv'} for details")
+        logger.warning(
+            f"Errors: {len(report.errors)} "
+            f"(see {config.export_dir_path / 'import_errors.csv'})"
+        )
 
-    # Save report
     if not args.dry_run:
-        report_path = config.export_dir / 'import_report.json'
-        with open(report_path, 'w') as f:
-            f.write(report.to_json())
-        logger.info(f"Report saved to: {report_path}")
+        report_path = config.export_dir_path / 'import_report.json'
+        report.to_json(report_path)
+        logger.info(f"Report:           {report_path}")
 
-    logger.info("=" * 80)
+    logger.info("=" * 78)
 
-    # Exit with appropriate code
-    if pages_failed > 0:
-        sys.exit(1)
-    else:
-        sys.exit(0)
+    sys.exit(1 if (pages_failed or images_failed) else 0)
 
 
 if __name__ == '__main__':

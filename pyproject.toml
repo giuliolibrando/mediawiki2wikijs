@@ -1,16 +1,28 @@
 [project]
 name = "mediawiki2wikijs"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.10.0"
+description = "Migrate a MediaWiki site to Wiki.js (2.x or 3.x), with resumable export and import"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31.0",
+    "requests-toolbelt>=1.0.0",
     "mwclient>=0.10.0",
-    "gql>=3.4.0",
     "pypandoc>=1.11",
     "python-dotenv>=1.0.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
     "pytest>=7.0.0",
     "responses>=0.23.0",
-    "vcrpy>=4.3.0",
 ]
+
+[project.scripts]
+mw2wikijs-export = "export:main"
+mw2wikijs-transform = "transform:main"
+mw2wikijs-import = "import_wikijs:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

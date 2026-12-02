@@ -1,275 +1,527 @@
-"""Content transformer for MediaWiki to Wiki.js migration tool.
+"""Content transformation from MediaWiki wikitext to Wiki.js markdown.
 
-This module handles content transformation including wikitext to markdown conversion,
-link transformation, image reference updates, and category mapping.
+The transformation runs in four steps:
+
+1. Pandoc converts wikitext to markdown.
+2. Pandoc artefacts that Wiki.js renders badly are cleaned up.
+3. ``[[Internal links]]`` are rewritten to the target Wiki.js paths.
+4. Image references are rewritten to the uploaded asset URLs.
+
+Pandoc is only required for step 1, and is therefore probed lazily: the import
+side can use the link/slug helpers of this module without Pandoc installed.
 """
 
 import re
-import pypandoc
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Callable, Dict, List, Optional
 
 from ..models import WikiPage
 from .logger import setup_logger
+from .slugify import slugify, wikijs_path
+
+# [[Target]] / [[Target|Text]] / [[Target#Section|Text]]
+WIKILINK_RE = re.compile(r'\[\[([^\]|#]+)(#[^\]|]*)?(?:\|([^\]]*))?\]\]')
+# [[Category:Name]] / [[Categoria:Name]] (localised wikis keep their own prefix)
+CATEGORY_RE = re.compile(
+    r'\[\[\s*(?:Category|Categoria|Kategorie|Catégorie|Categoría)\s*:\s*([^\]|]+)(?:\|[^\]]*)?\]\]',
+    re.IGNORECASE,
+)
+# [[File:Name.png|thumb|200px|Caption]] and the Image:/Media: aliases
+FILE_RE = re.compile(
+    r'\[\[\s*(?:File|Image|Immagine|Datei|Fichier|Archivo|Media)\s*:\s*([^\]|]+)((?:\|[^\]]*)*)\]\]',
+    re.IGNORECASE,
+)
+MAGIC_WORD_RE = re.compile(r'__(?:TOC|NOTOC|FORCETOC|NOEDITSECTION|NEWSECTIONLINK|NOGALLERY)__')
+TEMPLATE_RE = re.compile(r'\{\{([^}|]+)(?:\|[^}]*)?\}\}')
+
+# Pandoc markdown output: [text](target "title") and ![alt](src "title")
+MD_LINK_RE = re.compile(r'(?<!!)\[((?:[^\[\]\\]|\\.)*)\]\(\s*<?([^()<>\s]*)>?(?:\s+"((?:[^"\\]|\\.)*)")?\s*\)')
+MD_IMAGE_RE = re.compile(r'!\[((?:[^\[\]\\]|\\.)*)\]\(\s*<?([^()<>\s]*)>?(?:\s+"((?:[^"\\]|\\.)*)")?\s*\)')
+# An orphan caption paragraph that Pandoc leaves under a captionless image
+ORPHAN_CAPTION_RE = re.compile(
+    r'(?m)^!\[\]\(([^)\s]+)\s+"((?:[^"\\]|\\.)*)"\)\s*\n\n(?P<caption>[^\n]+)\n',
+)
+# Link targets that are URLs/anchors/absolute paths, i.e. not wiki page titles.
+# A bare "Help:Foo" is a namespaced wiki title, not a URL, so only the real URL
+# schemes are listed here.
+URL_SCHEMES = (
+    'http', 'https', 'ftp', 'ftps', 'mailto', 'tel', 'data', 'file',
+    'irc', 'ircs', 'news', 'nntp', 'sftp', 'ssh', 'svn', 'git', 'magnet',
+)
+EXTERNAL_TARGET_RE = re.compile(
+    r'^(?:(?:' + '|'.join(URL_SCHEMES) + r'):|//|/|#|\.{1,2}/)',
+    re.IGNORECASE,
+)
+
+# Localised aliases of the File namespace, normalised before Pandoc runs so
+# that Pandoc recognises them as images rather than as ordinary links.
+FILE_ALIAS_RE = re.compile(
+    r'\[\[\s*(?:Image|Immagine|Datei|Bild|Fichier|Archivo|Imagen|Arquivo|Fitxer)\s*:',
+    re.IGNORECASE,
+)
+
+# Pandoc markdown artefacts
+EMPTY_SPAN_RE = re.compile(r'\[\]\{[^}]*\}')
+ATTR_BLOCK_RE = re.compile(r'(?m)^\s*\{[.:#][^}]*\}\s*$')
+INLINE_ATTR_RE = re.compile(r'\s*\{\s*(?:\.[-\w]+|#[-\w]+|[-\w]+="[^"]*")(?:\s+(?:\.[-\w]+|#[-\w]+|[-\w]+="[^"]*"))*\s*\}')
+FENCED_DIV_RE = re.compile(r'(?m)^:::+.*$')
+HTML_COMMENT_SEP_RE = re.compile(r'(?m)^<!-- -->\s*$')
+# Image sizing hints that MediaWiki allows but that are not image captions
+IMAGE_OPTION_WORDS = {
+    'thumb', 'thumbnail', 'frame', 'framed', 'frameless', 'border',
+    'left', 'right', 'center', 'centre', 'none',
+    'top', 'middle', 'bottom', 'baseline', 'text-top', 'text-bottom',
+    'sub', 'super', 'upright', 'link', 'alt', 'page', 'class', 'lang',
+    'miniatura', 'destra', 'sinistra', 'centro', 'senzacornice',
+}
+
+
+# Extensions Wiki.js renders inline; anything else (PDF, XLSX, DOCX, ...) is
+# linked instead, the way MediaWiki renders a non-image [[File:...]].
+IMAGE_EXTENSIONS = frozenset({
+    '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.tif', '.tiff',
+    '.ico', '.avif',
+})
+
+
+def is_displayable_image(filename: str) -> bool:
+    """True when Wiki.js can render this file inline."""
+    return Path(str(filename or '')).suffix.lower() in IMAGE_EXTENSIONS
+
+
+def is_image_option(token: str) -> bool:
+    """True when a ``[[File:...|token]]`` token is a layout hint, not a caption."""
+    token = token.strip().lower()
+    if not token:
+        return True
+    if re.fullmatch(r'\d+\s*x?\s*\d*\s*px', token.replace(' ', '')):
+        return True
+    base = token.split('=', 1)[0].strip()
+    return base in IMAGE_OPTION_WORDS
 
 
 class ContentTransformer:
-    """Transforms MediaWiki content to Wiki.js compatible format."""
+    """Transforms MediaWiki content into Wiki.js compatible markdown."""
 
-    def __init__(self, error_callback=None):
-        """Initialize content transformer.
+    def __init__(
+        self,
+        error_callback: Optional[Callable[[str, str, str], None]] = None,
+        path_prefix: str = '',
+        include_namespace: bool = False,
+        asset_url_builder: Optional[Callable[[str], str]] = None,
+        markdown_flavor: str = 'gfm-raw_html',
+    ):
+        """Initialise the transformer.
 
         Args:
-            error_callback: Optional callback for logging errors (page_title, error_type, message)
+            error_callback: Called as ``(page_title, error_type, message)``
+            path_prefix: Prefix applied to every generated Wiki.js path
+            include_namespace: Keep the namespace as a leading path segment
+            asset_url_builder: Maps an exported image filename to its Wiki.js
+                asset URL. Defaults to ``/<filename>``.
+            markdown_flavor: Pandoc output format. The default disables raw
+                HTML so that wiki links and images come out as real markdown
+                (with ``gfm`` Pandoc emits ``<a class="wikilink">`` instead,
+                which no amount of link rewriting can reach).
         """
         self.logger = setup_logger(__name__)
         self.error_callback = error_callback
+        self.path_prefix = (path_prefix or '').strip('/')
+        self.include_namespace = include_namespace
+        self.asset_url_builder = asset_url_builder or (lambda name: f"/{name}")
+        self.markdown_flavor = markdown_flavor
+        self._pandoc_version: Optional[str] = None
+        # Titles seen in [[links]] that were not part of the export.
+        self.unresolved_links: Dict[str, int] = {}
+        self.templates_seen: Dict[str, int] = {}
 
-        # Check if Pandoc is available
+    # --------------------------------------------------------------- pandoc
+
+    def ensure_pandoc(self) -> str:
+        """Check that Pandoc is available, once per transformer.
+
+        Raises:
+            RuntimeError: if Pandoc is not installed.
+        """
+        if self._pandoc_version:
+            return self._pandoc_version
+
         try:
-            pypandoc.get_pandoc_version()
-            self.logger.info("Pandoc is available for content conversion")
-        except OSError:
-            self.logger.error("Pandoc is not installed. Install it from https://pandoc.org/installing.html")
-            raise RuntimeError("Pandoc is required but not installed")
+            import pypandoc
+            self._pandoc_version = str(pypandoc.get_pandoc_version())
+        except (OSError, ImportError) as exc:
+            raise RuntimeError(
+                "Pandoc is required to convert wikitext to markdown but was not found. "
+                "Install it from https://pandoc.org/installing.html "
+                "(macOS: 'brew install pandoc', Debian/Ubuntu: 'apt-get install pandoc'), "
+                "or run the export with --no-transform to keep the raw wikitext."
+            ) from exc
+
+        self.logger.debug(f"Using Pandoc {self._pandoc_version}")
+        return self._pandoc_version
 
     def convert_wikitext_to_markdown(self, wikitext: str, page_title: str = "") -> Optional[str]:
-        """Convert MediaWiki wikitext to Markdown format.
+        """Convert MediaWiki wikitext to markdown with Pandoc.
 
         Args:
-            wikitext: MediaWiki formatted content
-            page_title: Page title for error logging
+            wikitext: MediaWiki source
+            page_title: Page title, for error reporting
 
         Returns:
-            Markdown formatted content, or None if conversion fails
+            Markdown, or None if the conversion failed.
         """
-        if not wikitext:
+        if not wikitext or not wikitext.strip():
             return ""
 
+        self.ensure_pandoc()
+
+        import pypandoc
+
         try:
-            # Convert using pypandoc
-            markdown = pypandoc.convert_text(
+            return pypandoc.convert_text(
                 wikitext,
-                'markdown',
+                self.markdown_flavor,
                 format='mediawiki',
-                extra_args=['--wrap=none']  # Don't wrap lines
+                extra_args=['--wrap=none'],
             )
-
-            return markdown
-
-        except Exception as e:
-            error_msg = f"Pandoc conversion failed: {str(e)}"
-            self.logger.error(f"Failed to convert page '{page_title}': {error_msg}")
-
+        except Exception as exc:                       # pypandoc raises bare RuntimeError
+            message = f"Pandoc conversion failed: {exc}"
+            self.logger.error(f"Failed to convert page '{page_title}': {message}")
             if self.error_callback:
-                self.error_callback(page_title, 'pandoc_conversion_failed', error_msg)
-
+                self.error_callback(page_title, 'pandoc_conversion_failed', message)
             return None
 
-    def transform_internal_links(self, content: str) -> str:
-        """Transform MediaWiki internal links to Wiki.js format.
+    # -------------------------------------------------------------- cleanup
 
-        Converts:
-        - [[Page Name]] -> [Page Name](/page-name)
-        - [[Page Name|Display Text]] -> [Display Text](/page-name)
+    def cleanup_markdown(self, content: str) -> str:
+        """Remove Pandoc artefacts that Wiki.js would render literally."""
+        if not content:
+            return ''
+
+        content = EMPTY_SPAN_RE.sub('', content)
+        content = ATTR_BLOCK_RE.sub('', content)
+        content = FENCED_DIV_RE.sub('', content)
+        content = HTML_COMMENT_SEP_RE.sub('', content)
+        content = MAGIC_WORD_RE.sub('', content)
+
+        # Table/heading attribute blocks left inline, e.g. "| Header {.wikitable}"
+        content = INLINE_ATTR_RE.sub('', content)
+
+        # Collapse the runs of blank lines the removals leave behind.
+        content = re.sub(r'\n{3,}', '\n\n', content)
+        # Trailing whitespace on every line.
+        content = re.sub(r'[ \t]+$', '', content, flags=re.MULTILINE)
+
+        return content.strip() + '\n'
+
+    # ---------------------------------------------------------- extractions
+
+    def normalize_wikitext(self, wikitext: str) -> str:
+        """Normalise wikitext before handing it to Pandoc.
+
+        Pandoc only recognises the canonical English ``File:`` namespace, so a
+        localised wiki's ``[[Immagine:Logo.png]]`` would otherwise be converted
+        into a broken page link instead of an image.
+        """
+        return FILE_ALIAS_RE.sub('[[File:', wikitext or '')
+
+    def extract_categories(self, wikitext: str) -> List[str]:
+        """Read ``[[Category:...]]`` markers straight out of the wikitext.
+
+        This lets categories survive even when a page is transformed offline
+        from an existing export, without querying the MediaWiki API again.
+        """
+        seen: List[str] = []
+        for match in CATEGORY_RE.finditer(wikitext or ''):
+            name = match.group(1).strip()
+            if name and name not in seen:
+                seen.append(name)
+        return seen
+
+    def extract_templates(self, wikitext: str) -> List[str]:
+        """List the templates used by a page (they are not expanded)."""
+        names = []
+        for match in TEMPLATE_RE.finditer(wikitext or ''):
+            name = match.group(1).strip()
+            if name and not name.startswith('#') and name not in names:
+                names.append(name)
+        return names
+
+    def strip_categories(self, content: str) -> str:
+        """Remove category markers; they become Wiki.js tags instead."""
+        return CATEGORY_RE.sub('', content or '')
+
+    # ----------------------------------------------------------------- links
+
+    def normalize_page_title(self, title: str, namespace: Optional[str] = None) -> str:
+        """Build the Wiki.js path for a MediaWiki page title."""
+        return wikijs_path(
+            title,
+            namespace=namespace,
+            prefix=self.path_prefix,
+            include_namespace=self.include_namespace,
+        )
+
+    def transform_internal_links(
+        self,
+        content: str,
+        link_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> str:
+        """Rewrite ``[[Page]]`` links to Wiki.js markdown links.
 
         Args:
-            content: Markdown content with MediaWiki-style links
+            content: Markdown (or wikitext) content
+            link_resolver: Maps a MediaWiki title to a Wiki.js path. Returning
+                None means "not part of this export"; the link is still
+                rewritten to its computed path and counted as unresolved.
 
         Returns:
-            Content with Wiki.js formatted links
+            Content with ``[text](/path)`` links.
         """
-        # Pattern for [[target|text]] or [[target]]
-        pattern = r'\[\[([^\]|]+)(?:\|([^\]]+))?\]\]'
+        def replace(match: re.Match) -> str:
+            target = (match.group(1) or '').strip()
+            anchor = (match.group(2) or '').strip()
+            label = match.group(3)
 
-        def replace_link(match):
-            target = match.group(1).strip()
-            text = match.group(2).strip() if match.group(2) else target
+            if not target:
+                return match.group(0)
 
-            # Convert target to URL-safe path
-            path = self.normalize_page_title(target)
+            # An empty pipe ("[[Foo|]]") means "use the title as the label".
+            text = (label or '').strip() or target
 
-            return f"[{text}](/{path})"
+            resolved = link_resolver(target) if link_resolver else None
+            if resolved is None:
+                self.unresolved_links[target] = self.unresolved_links.get(target, 0) + 1
+                resolved = self.normalize_page_title(target)
 
-        transformed = re.sub(pattern, replace_link, content)
-        return transformed
+            fragment = ''
+            if anchor and anchor != '#':
+                fragment = '#' + slugify(anchor.lstrip('#'), fallback='')
 
-    def normalize_page_title(self, title: str) -> str:
-        """Create URL-safe path from page title.
+            return f"[{text}](/{resolved.lstrip('/')}{fragment})"
 
-        Args:
-            title: Original page title
+        return WIKILINK_RE.sub(replace, content or '')
 
-        Returns:
-            URL-safe path (lowercase, hyphen-separated, no special chars)
-        """
-        # Convert to lowercase
-        normalized = title.lower()
-
-        # Replace spaces and underscores with hyphens
-        normalized = normalized.replace(' ', '-').replace('_', '-')
-
-        # Remove or replace special characters (keep alphanumeric and hyphens)
-        safe_chars = 'abcdefghijklmnopqrstuvwxyz0123456789-'
-        normalized = ''.join(c if c in safe_chars else '-' for c in normalized)
-
-        # Remove consecutive hyphens
-        while '--' in normalized:
-            normalized = normalized.replace('--', '-')
-
-        # Remove leading/trailing hyphens
-        normalized = normalized.strip('-')
-
-        # Limit length to 200 characters
-        if len(normalized) > 200:
-            normalized = normalized[:200].rstrip('-')
-
-        return normalized or 'page'
+    # ---------------------------------------------------------------- images
 
     def update_image_references(
         self,
         content: str,
-        image_mapping: Dict[str, str]
+        image_mapping: Optional[Dict[str, str]] = None,
     ) -> str:
-        """Update image references with renamed filenames.
+        """Rewrite image references to the uploaded Wiki.js asset URLs.
 
-        Converts MediaWiki image syntax to markdown and updates filenames:
-        - [[File:Logo.png]] -> ![Logo.png](renamed-logo.png)
-        - [[Image:Logo.png|thumb|Caption]] -> ![Caption](renamed-logo.png)
+        Handles both leftover MediaWiki syntax (``[[File:Logo.png|thumb]]``)
+        and the markdown images Pandoc produced (``![](Logo.png)``).
 
         Args:
             content: Markdown content
-            image_mapping: Dict mapping original filename to renamed filename
-
-        Returns:
-            Content with updated image references
+            image_mapping: original MediaWiki filename -> exported filename
         """
-        # Pattern for MediaWiki image syntax (may still be present after conversion)
-        mw_pattern = r'\[\[(?:File|Image):([^\]|]+)(?:\|[^\]]+)?\]\]'
+        mapping = image_mapping or {}
 
-        def replace_mw_image(match):
+        def lookup(original: str) -> Optional[str]:
+            name = original.strip().replace('_', ' ')
+            for candidate in (original.strip(), name, Path(original).name, Path(name).name):
+                if candidate in mapping:
+                    return mapping[candidate]
+            # Case-insensitive fallback: MediaWiki uppercases the first letter.
+            lowered = {k.lower(): v for k, v in mapping.items()}
+            return lowered.get(name.lower()) or lowered.get(Path(name).name.lower())
+
+        def render(target: str, label: str, original: str) -> str:
+            """Embed an image, but link any other kind of attachment."""
+            if is_displayable_image(original) or is_displayable_image(target):
+                return f"![{label}]({self.asset_url_builder(target)})"
+            return f"[{label or Path(original).name}]({self.asset_url_builder(target)})"
+
+        def replace_mediawiki(match: re.Match) -> str:
             original = match.group(1).strip()
-            renamed = image_mapping.get(original, original)
-            alt_text = Path(original).stem  # Use filename without extension as alt
-            return f"![{alt_text}]({renamed})"
+            options = [o for o in (match.group(2) or '').split('|') if o.strip()]
+            captions = [o.strip() for o in options if not is_image_option(o)]
+            alt = captions[-1] if captions else Path(original).stem
 
-        content = re.sub(mw_pattern, replace_mw_image, content)
+            exported = lookup(original)
+            if not exported:
+                # Not exported (missing or skipped): keep a readable reference.
+                return render(Path(original).name, alt, original)
+            return render(exported, alt, original)
 
-        # Also update standard markdown image references
-        md_pattern = r'!\[([^\]]*)\]\(([^)]+)\)'
+        content = FILE_RE.sub(replace_mediawiki, content or '')
 
-        def replace_md_image(match):
-            alt_text = match.group(1)
-            original = match.group(2).strip()
+        def replace_markdown(match: re.Match) -> str:
+            alt, target = match.group(1), match.group(2).strip()
 
-            # Extract just the filename if it's a path
-            original_filename = Path(original).name
+            # Leave external images and already-absolute asset URLs alone.
+            if target.startswith(('http://', 'https://', '//', 'data:')):
+                return match.group(0)
 
-            # Check if we have a mapping for this image
-            renamed = image_mapping.get(original_filename, original)
+            raw_name = target.split('#')[0].split('?')[0]
+            exported = lookup(raw_name) or lookup(Path(raw_name).name)
+            if not exported:
+                if target.startswith('/'):
+                    return match.group(0)
+                exported = Path(raw_name).name
 
-            return f"![{alt_text}]({renamed})"
+            return render(exported, alt, raw_name)
 
-        content = re.sub(md_pattern, replace_md_image, content)
+        return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)', replace_markdown, content)
 
-        return content
+    def fix_pandoc_links(self, content: str) -> str:
+        """Tidy the markdown Pandoc produces for wiki links and images.
+
+        * ``[text](target "text")`` -> ``[text](target)`` (redundant title)
+        * ``![](img.png "Caption")`` followed by a bare ``Caption`` paragraph
+          -> ``![Caption](img.png)``
+        """
+        if not content:
+            return ''
+
+        def merge_caption(match: re.Match) -> str:
+            src, title, caption = match.group(1), match.group(2), match.group('caption')
+            if caption.strip() == title.strip():
+                return f'![{caption.strip()}]({src})\n'
+            return match.group(0)
+
+        content = ORPHAN_CAPTION_RE.sub(merge_caption, content)
+
+        def drop_redundant_title(match: re.Match) -> str:
+            text, target, title = match.group(1), match.group(2), match.group(3)
+            if title is not None and title.strip() == text.strip():
+                return f'[{text}]({target})'
+            return match.group(0)
+
+        return MD_LINK_RE.sub(drop_redundant_title, content)
+
+    def resolve_wiki_targets(
+        self,
+        content: str,
+        link_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> str:
+        """Rewrite markdown links that still point at MediaWiki page titles.
+
+        Pandoc turns ``[[Settore Basi Dati]]`` into ``[Settore Basi
+        Dati](Settore_Basi_Dati)``: a relative target that is a wiki title, not
+        a Wiki.js path. Those are resolved here; real URLs, anchors and
+        absolute paths are left untouched.
+        """
+        def replace(match: re.Match) -> str:
+            text, target, title = match.group(1), match.group(2), match.group(3)
+
+            if not target or EXTERNAL_TARGET_RE.match(target):
+                return match.group(0)
+
+            raw_target, _, fragment = target.partition('#')
+            wiki_title = raw_target.replace('_', ' ').strip()
+            if not wiki_title:
+                return match.group(0)
+
+            resolved = link_resolver(wiki_title) if link_resolver else None
+            if resolved is None:
+                self.unresolved_links[wiki_title] = self.unresolved_links.get(wiki_title, 0) + 1
+                resolved = self.normalize_page_title(wiki_title)
+
+            anchor = '#' + slugify(fragment, fallback='') if fragment else ''
+            suffix = f' "{title}"' if title else ''
+            return f'[{text}](/{resolved.lstrip("/")}{anchor}{suffix})'
+
+        return MD_LINK_RE.sub(replace, content or '')
+
+    # ------------------------------------------------------------------ tags
 
     def map_categories_to_tags(self, categories: List[str]) -> List[str]:
-        """Convert MediaWiki categories to Wiki.js tags.
-
-        Args:
-            categories: List of category names (without "Category:" prefix)
-
-        Returns:
-            List of tag strings (lowercase, hyphen-separated)
-        """
-        tags = []
-
-        for category in categories:
-            # Normalize category name to tag format
-            tag = self.normalize_page_title(category)
-            tags.append(tag)
-
+        """Convert MediaWiki categories into Wiki.js tags."""
+        tags: List[str] = []
+        for category in categories or []:
+            name = str(category)
+            if ':' in name:
+                name = name.split(':', 1)[1]
+            tag = slugify(name, fallback='')
+            if tag and tag not in tags:
+                tags.append(tag)
         return tags
+
+    # ------------------------------------------------------------ whole page
 
     def transform_page(
         self,
         page: WikiPage,
-        image_mapping: Optional[Dict[str, str]] = None
+        image_mapping: Optional[Dict[str, str]] = None,
+        link_resolver: Optional[Callable[[str], Optional[str]]] = None,
     ) -> bool:
-        """Transform a WikiPage from MediaWiki format to Wiki.js format.
+        """Transform one page in place, from wikitext to Wiki.js markdown.
 
-        This is the main transformation method that:
-        1. Converts wikitext to markdown
-        2. Transforms internal links
-        3. Updates image references
-        4. Maps categories to tags
+        A page whose ``content_format`` is already ``"markdown"`` is left
+        untouched, so re-running a transform over an export is safe.
 
         Args:
-            page: WikiPage object to transform (modified in-place)
-            image_mapping: Optional dict mapping original to renamed image filenames
+            page: Page to transform (modified in place)
+            image_mapping: original image filename -> exported filename
+            link_resolver: Maps a MediaWiki title to a Wiki.js path
 
         Returns:
-            True if transformation succeeds, False otherwise
+            True on success.
         """
         try:
-            # Step 1: Convert wikitext to markdown
-            markdown = self.convert_wikitext_to_markdown(page.content, page.title)
+            if page.content_format == 'markdown':
+                self.logger.debug(f"Page already transformed, skipping: {page.title}")
+                return True
 
+            wikitext = page.content or ''
+
+            # Categories and templates are read before Pandoc touches them.
+            categories = page.categories or self.extract_categories(wikitext)
+            for name in self.extract_templates(wikitext):
+                self.templates_seen[name] = self.templates_seen.get(name, 0) + 1
+
+            markdown = self.convert_wikitext_to_markdown(
+                self.normalize_wikitext(self.strip_categories(wikitext)), page.title
+            )
             if markdown is None:
                 return False
 
-            # Step 2: Transform internal links
-            markdown = self.transform_internal_links(markdown)
+            markdown = self.cleanup_markdown(markdown)
+            markdown = self.fix_pandoc_links(markdown)
+            # Any [[...]] Pandoc left behind (inside nowiki, code blocks, ...).
+            markdown = self.transform_internal_links(markdown, link_resolver)
+            markdown = self.resolve_wiki_targets(markdown, link_resolver)
+            markdown = self.update_image_references(markdown, image_mapping)
 
-            # Step 3: Update image references if mapping provided
-            if image_mapping:
-                markdown = self.update_image_references(markdown, image_mapping)
-
-            # Update page content
             page.content = markdown
+            page.content_format = 'markdown'
+            page.categories = self.map_categories_to_tags(categories)
+            page.path = page.path or self.normalize_page_title(page.title, page.namespace)
 
-            # Step 4: Map categories to tags (stored in categories field)
-            if page.categories:
-                page.categories = self.map_categories_to_tags(page.categories)
-
-            # Step 5: Generate normalized path for Wiki.js
-            page.path = self.normalize_page_title(page.title)
-
-            self.logger.debug(f"Successfully transformed page: {page.title}")
+            self.logger.debug(f"Transformed page: {page.title}")
             return True
 
-        except Exception as e:
-            error_msg = f"Transformation failed: {str(e)}"
-            self.logger.error(f"Failed to transform page '{page.title}': {error_msg}")
-
+        except RuntimeError:
+            # Missing Pandoc is fatal for the whole run, not just this page.
+            raise
+        except Exception as exc:
+            message = f"Transformation failed: {exc}"
+            self.logger.error(f"Failed to transform page '{page.title}': {message}")
             if self.error_callback:
-                self.error_callback(page.title, 'transformation_failed', error_msg)
-
+                self.error_callback(page.title, 'transformation_failed', message)
             return False
 
     def transform_batch(
         self,
         pages: List[WikiPage],
-        image_mapping: Optional[Dict[str, str]] = None
-    ) -> tuple[int, int]:
-        """Transform multiple pages in batch.
-
-        Args:
-            pages: List of WikiPage objects to transform
-            image_mapping: Optional dict mapping original to renamed image filenames
+        image_mapping: Optional[Dict[str, str]] = None,
+        link_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> tuple:
+        """Transform several pages.
 
         Returns:
-            Tuple of (success_count, failure_count)
+            Tuple of (success_count, failure_count).
         """
-        success_count = 0
-        failure_count = 0
-
+        succeeded = failed = 0
         for page in pages:
-            if self.transform_page(page, image_mapping):
-                success_count += 1
+            if self.transform_page(page, image_mapping, link_resolver):
+                succeeded += 1
             else:
-                failure_count += 1
+                failed += 1
 
-        self.logger.info(f"Batch transformation complete: {success_count} succeeded, {failure_count} failed")
-        return success_count, failure_count
+        self.logger.info(f"Transformed {succeeded} pages, {failed} failed")
+        return succeeded, failed
