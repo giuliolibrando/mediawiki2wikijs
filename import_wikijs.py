@@ -154,6 +154,11 @@ Examples:
         '--dry-run', action='store_true',
         help='Show what would be imported without changing Wiki.js'
     )
+    parser.add_argument(
+        '--skip-render', action='store_true',
+        help="Wiki.js 3: do not ask the server to build each page's HTML. "
+             "Pages then show up blank until something re-saves them."
+    )
     scope_group = parser.add_mutually_exclusive_group()
     scope_group.add_argument(
         '--skip-images', action='store_true',
@@ -725,6 +730,8 @@ def main():
         if not args.dry_run:
             manifest.save()
 
+    renders_queued = 0
+
     pages_created = pages_updated = pages_skipped = pages_unchanged = pages_failed = 0
     report = MigrationReport(
         operation='import',
@@ -776,6 +783,13 @@ def main():
             )
 
         logger.info(f"Importing {len(page_files)} page(s)...")
+
+        # Wiki.js 3 serves a stored render, not the source, and only its editor
+        # produces one; a page written through the API arrives blank without
+        # this. Wiki.js 2 renders on read, so it needs nothing.
+        wants_render = client.api_version >= 3 and not args.skip_render and not args.dry_run
+        renders_queued = 0
+        render_unavailable = False
 
         interrupted = False
 
@@ -845,6 +859,24 @@ def main():
                         target.imported_hash = content_hash(page.content)
                         target.imported_at = datetime.now().isoformat(timespec='seconds')
                         manifest.put_page(target)
+
+                        page_id = wikijs_id or target.wikijs_id
+                        if wants_render and page_id and not render_unavailable:
+                            outcome = client.request_render(page_id)
+                            if outcome.succeeded:
+                                renders_queued += 1
+                            else:
+                                # One notice, not one per page: whatever stops
+                                # the renderer stops it for all of them.
+                                render_unavailable = True
+                                logger.warning(
+                                    f"Wiki.js could not be asked to render "
+                                    f"'{page.title}': {outcome.message}. Pages will "
+                                    f"look blank until each is opened and saved. "
+                                    f"The server renders with the Puppeteer "
+                                    f"extension; without it there is nothing to "
+                                    f"build the HTML with."
+                                )
                 else:
                     pages_failed += 1
                     report.add_error(str(page.id), page.title, 'import_failed',
@@ -894,6 +926,8 @@ def main():
     logger.info(f"Pages unchanged:  {pages_unchanged}")
     logger.info(f"Pages skipped:    {pages_skipped}")
     logger.info(f"Pages failed:     {pages_failed}")
+    if renders_queued:
+        logger.info(f"Renders queued:   {renders_queued}")
 
     if not args.skip_images:
         logger.info(f"Images uploaded:  {images_uploaded}")

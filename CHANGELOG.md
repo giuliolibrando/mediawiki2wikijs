@@ -59,6 +59,14 @@ refusal still shows the route is there.
 
 ### Fixed
 
+- **Every page imported into Wiki.js 3 showed up blank.** Wiki.js 3 serves a
+  stored render rather than the source, and its markdown pipeline lives in the
+  frontend, so the editor renders a page as it saves it and posts both halves.
+  A page written through the API has no editor behind it and arrived with an
+  empty render. The import now asks the server to render each page it writes
+  (`POST /pages/{id}/render`, which drives the same pipeline in a headless
+  browser), reports once if the renderer is unavailable rather than per page,
+  and takes `--skip-render` to turn the request off.
 - **Wiki.js 3 saw no existing pages, so every run recreated them.**
   `GET /_api/sites/{siteId}/pages` is documented as "not implemented yet -
   always answers with an empty list". The page index now comes from

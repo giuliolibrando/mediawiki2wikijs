@@ -1025,6 +1025,35 @@ class WikiJsClientV3(BaseWikiJsClient):
             raw=payload,
         )
 
+    def request_render(self, page_id: Any) -> OperationResult:
+        """Ask Wiki.js to build a page's HTML from its source.
+
+        Wiki.js 3 stores a page twice: the source, and the HTML the browser is
+        actually served. Its markdown pipeline lives in the frontend, so the
+        editor renders a page as it saves it and posts both halves. A page
+        written through the API has no editor behind it, so it arrives with an
+        empty render and shows up blank however correct its source is.
+
+        This queues the server's own renderer, which drives that same frontend
+        pipeline in a headless browser, so the result matches what the editor
+        would have produced. It needs the Puppeteer extension and answers 503
+        without it; the queue is drained one page at a time, so the call
+        returns before the render exists.
+        """
+        try:
+            payload = self.rest('POST', self._site_path(f'/pages/{page_id}/render'))
+        except WikiJsError as exc:
+            return OperationResult(succeeded=False, message=str(exc))
+
+        if not isinstance(payload, dict):
+            return OperationResult(succeeded=True, page_id=str(page_id))
+
+        return OperationResult(
+            succeeded=bool(payload.get('ok', True)),
+            message=payload.get('message') or '',
+            page_id=str(page_id),
+            raw=payload,
+        )
     # ---------------------------------------------------------------- assets
 
     def upload_asset(self, file_path: str, folder: Optional[str] = None) -> OperationResult:

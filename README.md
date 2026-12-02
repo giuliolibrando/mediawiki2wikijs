@@ -314,7 +314,7 @@ src/lib/
   slugify.py              paths and filenames
   logger.py               logging, CSV error log
 src/models/               WikiPage, ImageAsset, Checkpoint, MigrationReport
-tests/                    162 tests, no live server needed
+tests/                    174 tests, no live server needed
 ```
 
 ## Tests
@@ -364,6 +364,17 @@ Extensions* and re-run with `--images-only`. The import names every clashing
 extension in one line at the end of the upload phase. The tool cannot change
 the setting itself: it is an administrative route, and a personal access token
 is refused on all of them.
+
+**Wiki.js 3: every imported page looks blank** — Wiki.js 3 stores a page
+twice, the source and the HTML it serves, and its markdown pipeline lives in
+the frontend: the editor renders a page as it saves it and posts both halves.
+A page written through the API has no editor behind it, so it arrives with an
+empty render and shows nothing however correct its source is. The import
+therefore asks the server to render each page it writes, which it does by
+driving that same pipeline in a headless browser. That needs the **Puppeteer
+extension**; without it the call answers 503, the import says so once and the
+pages stay blank until each is opened and saved. `--skip-render` turns the
+request off.
 
 **Wiki.js 3: an uploaded image 404s at `/_files/...`** — that path is right;
 Wiki.js resolves the site from the hostname and then judges the request against

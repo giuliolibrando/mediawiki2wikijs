@@ -616,3 +616,35 @@ def test_v3_page_listing_stops_on_a_short_page():
 
     assert len(WikiJsClientV3(BASE, 'key', site_id=SITE_ID).list_pages()) == 1
     assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_v3_request_render_queues_the_page():
+    page_id = 'aaaaaaaa-0000-0000-0000-000000000000'
+    responses.post(
+        f"{PAGES_URL}/{page_id}/render",
+        status=202,
+        json={'ok': True, 'message': 'Page queued for rendering.'},
+    )
+
+    result = WikiJsClientV3(BASE, 'token', site_id=SITE_ID).request_render(page_id)
+
+    assert result.succeeded
+    assert result.page_id == page_id
+    assert responses.calls[-1].request.method == 'POST'
+
+
+@responses.activate
+def test_v3_request_render_reports_a_missing_renderer_instead_of_raising():
+    # Without the Puppeteer extension there is nothing to build the HTML with.
+    page_id = 'aaaaaaaa-0000-0000-0000-000000000000'
+    responses.post(
+        f"{PAGES_URL}/{page_id}/render",
+        status=503,
+        json={'ok': False, 'statusCode': 503, 'message': 'Puppeteer is not installed.'},
+    )
+
+    result = WikiJsClientV3(BASE, 'token', site_id=SITE_ID).request_render(page_id)
+
+    assert not result.succeeded
+    assert 'Puppeteer' in result.message
