@@ -6,7 +6,7 @@ Your repository is now **ready to push** to GitHub! Everything has been configur
 
 - [x] All code committed (4 commits total)
 - [x] Branch renamed to `main`
-- [x] Remote added: `https://github.com/sbonaime/mediawiki2wikijs.git`
+- [x] Remote added: `https://github.com/giuliolibrando/mediawiki2wikijs.git`
 - [x] Documentation updated with correct URLs
 - [x] Email updated to: bonaime@ipgp.fr
 - [x] CI/CD workflow configured
@@ -48,7 +48,7 @@ git push origin v0.9.0
 ```
 
 Then go to GitHub:
-1. Navigate to your repository: `https://github.com/sbonaime/mediawiki2wikijs`
+1. Navigate to your repository: `https://github.com/giuliolibrando/mediawiki2wikijs`
 2. Click **"Releases"** on the right sidebar
 3. Click **"Draft a new release"**
 4. Select tag: **v0.9.0**
@@ -59,7 +59,7 @@ Then go to GitHub:
 
 ### Step 4: Configure Repository Settings
 
-Go to: `https://github.com/sbonaime/mediawiki2wikijs/settings`
+Go to: `https://github.com/giuliolibrando/mediawiki2wikijs/settings`
 
 **Topics** (under "About" section on main page):
 - Click the gear icon ⚙️ next to "About"
@@ -80,7 +80,7 @@ Go to: `https://github.com/sbonaime/mediawiki2wikijs/settings`
 After first successful CI run, you can add badges to README.md:
 
 ```markdown
-[![CI Status](https://github.com/sbonaime/mediawiki2wikijs/workflows/Python%20CI/badge.svg)](https://github.com/sbonaime/mediawiki2wikijs/actions)
+[![CI Status](https://github.com/giuliolibrando/mediawiki2wikijs/workflows/Python%20CI/badge.svg)](https://github.com/giuliolibrando/mediawiki2wikijs/actions)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ```
@@ -88,7 +88,7 @@ After first successful CI run, you can add badges to README.md:
 ## 🎉 You're Done!
 
 Once you push, your project will be live at:
-**https://github.com/sbonaime/mediawiki2wikijs**
+**https://github.com/giuliolibrando/mediawiki2wikijs**
 
 ## 📊 What Happens Next
 

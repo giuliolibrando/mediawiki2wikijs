@@ -48,7 +48,7 @@ Windows: https://pandoc.org/installing.html
 ## Installation
 
 ```bash
-git clone https://github.com/sbonaime/mediawiki2wikijs.git
+git clone https://github.com/giuliolibrando/mediawiki2wikijs.git
 cd mediawiki2wikijs
 uv sync                             # or: pip install -r requirements.txt
 cp .env.example .env                # then edit .env
