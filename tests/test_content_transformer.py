@@ -233,3 +233,141 @@ def test_real_images_are_still_embedded(transformer):
     transformer.transform_page(page, image_mapping={'Foto.JPG': 'foto.jpg'})
 
     assert '![La foto](/mediawiki/foto.jpg)' in page.content
+
+
+# -------------------------------------------------------------- galleries
+
+def test_gallery_entries_become_file_links():
+    # Pandoc drops a <gallery>, taking every file it showed with it.
+    transformer = ContentTransformer()
+    out = transformer.expand_galleries(
+        '<gallery widths=200px>\n'
+        'Nota.pdf|Una nota\n'
+        'photo.jpg\n'
+        '</gallery>\n'
+    )
+
+    assert '[[File:Nota.pdf|Una nota]]' in out
+    assert '[[File:photo.jpg]]' in out
+    assert 'gallery' not in out
+
+
+def test_gallery_keeps_a_namespace_the_entry_already_has():
+    transformer = ContentTransformer()
+    out = transformer.expand_galleries('<gallery>\nImmagine:Logo.png|C\n</gallery>')
+
+    assert '[[Immagine:Logo.png|C]]' in out
+    assert 'File:Immagine:' not in out
+
+
+def test_gallery_ignores_blank_lines_and_a_leading_colon():
+    transformer = ContentTransformer()
+    out = transformer.expand_galleries('<gallery>\n\n  :Logo.png  \n\n</gallery>')
+
+    assert out.strip() == '[[File:Logo.png]]'
+
+
+def test_an_empty_gallery_leaves_nothing_behind():
+    transformer = ContentTransformer()
+
+    out = transformer.expand_galleries('a\n<gallery>\n</gallery>\nb')
+
+    assert 'gallery' not in out
+    assert out.split() == ['a', 'b']
+
+
+def test_normalize_wikitext_expands_galleries_and_aliases_together():
+    transformer = ContentTransformer()
+    out = transformer.normalize_wikitext('<gallery>\nImmagine:Logo.png|C\n</gallery>')
+
+    # The alias is canonicalised after the gallery is expanded.
+    assert '[[File:Logo.png|C]]' in out
+
+
+# ------------------------------------------------------- the Media namespace
+
+def test_media_links_point_at_the_file_not_a_page():
+    # [[Media:x]] links to the file; Pandoc keeps the prefix in the target, and
+    # the page-link resolution would otherwise make it /media-x-pdf.
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.resolve_media_links('[Nota](Media:note.pdf)')
+
+    assert out == '[Nota](/mediawiki/note.pdf)'
+
+
+def test_media_links_use_the_exported_filename():
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    # Pandoc writes the target with underscores, as MediaWiki stores it; the
+    # lookup has to find the name the export used all the same.
+    out = transformer.resolve_media_links(
+        '[Nota](Media:Nota_29452.pdf)', {'Nota 29452.pdf': 'nota-29452.pdf'},
+    )
+
+    assert out == '[Nota](/mediawiki/nota-29452.pdf)'
+
+
+def test_a_media_label_wrapped_over_two_lines_is_still_replaced():
+    # Pandoc wraps a long label, so the link text can hold a newline.
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.resolve_media_links(
+        '[Media:Relazione Riunione\nStranieri_FINALE.pdf]'
+        '(Media:Relazione_Riunione_Stranieri_FINALE.pdf)'
+    )
+
+    assert out == '[Relazione_Riunione_Stranieri_FINALE.pdf]' \
+                  '(/mediawiki/Relazione_Riunione_Stranieri_FINALE.pdf)'
+
+
+def test_an_uncaptioned_media_link_is_labelled_with_the_file_name():
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.resolve_media_links('[Media:note.pdf](Media:note.pdf)')
+
+    assert out == '[note.pdf](/mediawiki/note.pdf)'
+
+
+def test_media_resolution_leaves_page_links_alone():
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+    content = '[Page](Some Page)\n[Other](/already/absolute)\n'
+
+    assert transformer.resolve_media_links(content) == content
+
+
+def test_an_image_pandoc_made_of_a_media_link_becomes_a_link():
+    # Media: never embeds. Pandoc still writes an image for one nested in a
+    # File: caption, and that image is wrong however it got there.
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.resolve_media_links('![alt](Media:photo.jpg)')
+
+    assert out == '[alt](/mediawiki/photo.jpg)'
+
+
+def test_a_plain_link_naming_an_exported_file_points_at_the_asset():
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.update_image_references(
+        '[disegno](www.uniroma1.it.jpg)', {'www.uniroma1.it.jpg': 'www-uniroma1-it.jpg'},
+    )
+
+    assert out == '[disegno](/mediawiki/www-uniroma1-it.jpg)'
+
+
+def test_a_plain_link_to_an_unknown_target_is_left_alone():
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+    content = '[a page](/some-page)\n[external](https://example.com/x.jpg)\n'
+
+    assert transformer.update_image_references(content, {}) == content
+
+
+def test_a_media_image_stays_a_link_rather_than_becoming_an_embed():
+    # That is the whole difference between File: and Media:.
+    transformer = ContentTransformer(asset_url_builder=lambda n: f'/mediawiki/{n}')
+
+    out = transformer.resolve_media_links('[Foto](Media:photo.jpg)')
+
+    assert out.startswith('[')
+    assert not out.startswith('![')

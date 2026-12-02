@@ -60,6 +60,24 @@ FILE_ALIAS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A MediaWiki gallery is a block of file names, one per line, with an optional
+# caption after a pipe. Pandoc has no idea what the tag means and drops it, so
+# every file shown that way would be lost: in a real export this silently took
+# out images and attachments that pages did reference.
+GALLERY_RE = re.compile(r'<gallery\b[^>]*>(.*?)</gallery>', re.IGNORECASE | re.DOTALL)
+
+# MediaWiki's Media: namespace links straight to a file rather than to the
+# file's description page, and Pandoc keeps the prefix in the link target:
+# [[Media:note.pdf|Note]] comes out as [Note](Media:note.pdf). Left alone it
+# would be resolved as an ordinary page link, to a page that does not exist.
+# The leading "!" is matched and thrown away on purpose: Media: never embeds,
+# so an image Pandoc produced for one - which it does for a Media: link nested
+# in a File: caption - is wrong whatever it looks like.
+MEDIA_LINK_RE = re.compile(
+    r'!?\[([^\]]*)\]\(\s*(?:media|medium)\s*:\s*([^)\s"]+)(\s+"[^"]*")?\s*\)',
+    re.IGNORECASE,
+)
+
 # Pandoc markdown artefacts
 EMPTY_SPAN_RE = re.compile(r'\[\]\{[^}]*\}')
 ATTR_BLOCK_RE = re.compile(r'(?m)^\s*\{[.:#][^}]*\}\s*$')
@@ -221,9 +239,48 @@ class ContentTransformer:
 
         Pandoc only recognises the canonical English ``File:`` namespace, so a
         localised wiki's ``[[Immagine:Logo.png]]`` would otherwise be converted
-        into a broken page link instead of an image.
+        into a broken page link instead of an image. Galleries are rewritten
+        here too, for the same reason: into the file links Pandoc does
+        understand, rather than being dropped with everything they showed.
         """
-        return FILE_ALIAS_RE.sub('[[File:', wikitext or '')
+        return FILE_ALIAS_RE.sub('[[File:', self.expand_galleries(wikitext or ''))
+
+    @staticmethod
+    def expand_galleries(wikitext: str) -> str:
+        """Turn each ``<gallery>`` into the file links it stands for.
+
+        A gallery lists one file per line, ``Name.ext|optional caption``, with
+        no ``[[...]]`` around it and often without the ``File:`` prefix. Pandoc
+        passes the tag through as raw HTML and the files inside it never become
+        links, so they are rewritten as ordinary ``[[File:...]]`` links and
+        then follow the same path as every other file on the page - embedded
+        when they are images, linked when they are not.
+        """
+        def expand(match: 're.Match[str]') -> str:
+            links = []
+            for line in match.group(1).splitlines():
+                entry = line.strip()
+                if not entry or entry.startswith('<'):
+                    continue
+
+                name, _, caption = entry.partition('|')
+                name = name.strip().lstrip(':')
+                if not name:
+                    continue
+
+                # A gallery entry may already name its namespace.
+                if not re.match(r'(?i)^(file|image|immagine|imagen|fichier|datei|media)\s*:', name):
+                    name = f'File:{name}'
+
+                # A caption may hold anything, brackets included - a real
+                # export had "Nota al ticket [2017...]" - and those would close
+                # the [[...]] early and leave broken markup behind.
+                caption = caption.strip().replace('[', '(').replace(']', ')')
+                links.append(f'[[{name}|{caption}]]' if caption else f'[[{name}]]')
+
+            return '\n\n' + '\n\n'.join(links) + '\n\n' if links else '\n'
+
+        return GALLERY_RE.sub(expand, wikitext)
 
     def extract_categories(self, wikitext: str) -> List[str]:
         """Read ``[[Category:...]]`` markers straight out of the wikitext.
@@ -304,6 +361,46 @@ class ContentTransformer:
 
     # ---------------------------------------------------------------- images
 
+    def resolve_media_links(
+        self,
+        content: str,
+        image_mapping: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Point ``Media:`` links at the file itself.
+
+        Unlike ``File:``, the ``Media:`` namespace links to a file rather than
+        embedding it or opening its description page - that is the whole
+        difference between the two - so an image reached this way stays a link.
+
+        This runs before the page-link resolution, which would otherwise take
+        ``Media:note.pdf`` for the title of a page and turn it into
+        ``/media-note-pdf``, a page that does not exist.
+        """
+        mapping = image_mapping or {}
+
+        def exported_name(original: str) -> str:
+            name = original.strip().replace('_', ' ')
+            for candidate in (original.strip(), name, Path(original).name, Path(name).name):
+                if candidate in mapping:
+                    return mapping[candidate]
+            lowered = {k.lower(): v for k, v in mapping.items()}
+            return (
+                lowered.get(name.lower())
+                or lowered.get(Path(name).name.lower())
+                or Path(original).name
+            )
+
+        def replace(match: re.Match) -> str:
+            label, original = match.group(1).strip(), match.group(2).strip()
+            # Without a caption Pandoc labels the link with the whole target,
+            # prefix and all; the file's name reads better than "Media:x.pdf".
+            if not label or label.lower().lstrip(':').startswith(('media:', 'medium:', 'file:')):
+                label = Path(original).name
+            target = self.asset_url_builder(exported_name(original))
+            return f"[{label}]({target})"
+
+        return MEDIA_LINK_RE.sub(replace, content or '')
+
     def update_image_references(
         self,
         content: str,
@@ -365,7 +462,35 @@ class ContentTransformer:
 
             return render(exported, alt, raw_name)
 
-        return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)', replace_markdown, content)
+        content = re.sub(
+            r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)', replace_markdown, content
+        )
+
+        def replace_file_link(match: re.Match) -> str:
+            """Point a plain link at an exported file when it names one.
+
+            Pandoc writes a link rather than an image wherever an image cannot
+            carry what the wikitext put in it - a File: whose caption holds a
+            link, say - and the target is then a bare file name that nothing
+            else resolves. Page links have already been made absolute by this
+            point, so a relative target naming a known file is a file.
+            """
+            label, target = match.group(1), match.group(2).strip()
+            if target.startswith(('http://', 'https://', '//', 'data:', '/', '#', 'mailto:')):
+                return match.group(0)
+
+            raw_name = target.split('#')[0].split('?')[0]
+            exported = lookup(raw_name) or lookup(Path(raw_name).name)
+            if not exported:
+                return match.group(0)
+
+            return f"[{label}]({self.asset_url_builder(exported)})"
+
+        return re.sub(
+            r'(?<!\!)\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)',
+            replace_file_link,
+            content,
+        )
 
     def fix_pandoc_links(self, content: str) -> str:
         """Tidy the markdown Pandoc produces for wiki links and images.
@@ -483,6 +608,7 @@ class ContentTransformer:
             markdown = self.cleanup_markdown(markdown)
             markdown = self.fix_pandoc_links(markdown)
             # Any [[...]] Pandoc left behind (inside nowiki, code blocks, ...).
+            markdown = self.resolve_media_links(markdown, image_mapping)
             markdown = self.transform_internal_links(markdown, link_resolver)
             markdown = self.resolve_wiki_targets(markdown, link_resolver)
             markdown = self.update_image_references(markdown, image_mapping)

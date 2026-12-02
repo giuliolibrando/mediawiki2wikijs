@@ -113,7 +113,15 @@ def test_transforming_twice_is_a_no_op(legacy_export, config):
         encoding='utf-8') == first
 
 
-def test_force_re_transforms_and_invalidates_the_import_hash(legacy_export, config):
+def test_force_leaves_an_already_transformed_page_exactly_as_it_was(legacy_export, config):
+    """--force must not re-run the converter over markdown.
+
+    A page is converted from its wikitext and the export keeps only the
+    result, so a page already in markdown has nothing left to convert. Running
+    the wikitext converter over it again does not redo the conversion, it
+    strips a few more links and images on every pass - which is how a real
+    export came out with fewer references than the run before.
+    """
     storage, manifest = legacy_export
     import logging
     logger = logging.getLogger('test')
@@ -121,13 +129,21 @@ def test_force_re_transforms_and_invalidates_the_import_hash(legacy_export, conf
     bootstrap_manifest(storage, manifest, config, logger)
     transform_export(storage, manifest, config, logger)
 
+    path = storage.base_dir / 'Main' / 'Settore Basi Dati.md'
+    before = path.read_text(encoding='utf-8')
+
     record = manifest.page_by_file('Main/Settore Basi Dati.md')
-    record.imported_hash = 'stale'
+    record.imported_hash = 'already-imported'
 
-    transform_export(storage, manifest, config, logger, force=True)
+    succeeded, failed, skipped = transform_export(
+        storage, manifest, config, logger, force=True,
+    )
 
-    # The content may have been rewritten, so the previous import no longer counts.
-    assert record.imported_hash is None
+    assert (succeeded, failed) == (0, 0)
+    assert skipped >= 1
+    assert path.read_text(encoding='utf-8') == before
+    # Nothing was rewritten, so what was imported still stands.
+    assert record.imported_hash == 'already-imported'
 
 
 def test_unchanged_pages_are_detectable_between_imports(legacy_export, config):
@@ -264,3 +280,35 @@ def test_asset_url_map_is_empty_for_wikijs_2(tmp_path):
     client = WikiJsClientV2('https://wiki.example.com', 'key')
 
     assert build_asset_url_map(manifest, client, 'mediawiki') == {}
+
+
+def test_force_reports_markdown_pages_as_skipped(tmp_path):
+    """The guard is reported, not silent, so a re-export is the obvious next step."""
+    from src.lib.manifest import ExportManifest, PageRecord
+    from src.lib.storage_manager import StorageManager
+    from src.lib.transform_runner import transform_export
+
+    storage = StorageManager(tmp_path)
+    (tmp_path / 'Main').mkdir(exist_ok=True)
+    page_file = tmp_path / 'Main' / 'Done.md'
+    original = '# Already markdown\n\n![](/mediawiki/x.png)\n'
+    page_file.write_text(original, encoding='utf-8')
+
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_page(PageRecord(
+        title='Done', namespace='Main', source_id='1', source_url='', revision_id='1',
+        file='Main/Done.md', wikijs_path='done', content_format='markdown',
+    ))
+
+    class _Config:
+        wikijs_asset_folder = 'mediawiki'
+        wikijs_path_prefix = ''
+        include_namespace_in_path = False
+
+    import logging
+    succeeded, failed, skipped = transform_export(
+        storage, manifest, _Config(), logging.getLogger('t'), force=True,
+    )
+
+    assert (succeeded, failed, skipped) == (0, 0, 1)
+    assert page_file.read_text(encoding='utf-8') == original

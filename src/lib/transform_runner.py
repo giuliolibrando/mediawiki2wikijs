@@ -178,13 +178,32 @@ def transform_export(
     transformer, resolve_link = make_transformer(manifest, config, on_error)
     image_mapping = manifest.image_mapping()
 
+    # A page is transformed from its wikitext, and the export keeps only the
+    # result: once a page is markdown its wikitext is gone. Running the
+    # wikitext converter over markdown does not redo the conversion, it
+    # corrupts the page a little more each time - links and images lost one
+    # pass after another - so --force cannot reach those pages. Re-exporting
+    # is what re-transforms them, because that fetches the wikitext again.
+    already_markdown = [
+        record for record in manifest.pages.values()
+        if record.content_format == 'markdown'
+    ]
+
     candidates: List[PageRecord] = sorted(
         (
             record for record in manifest.pages.values()
-            if force or record.content_format != 'markdown'
+            if record.content_format != 'markdown'
         ),
         key=lambda record: record.key(),
     )
+
+    if force and already_markdown:
+        logger.warning(
+            f"{len(already_markdown)} page(s) are already markdown and were left "
+            f"alone: their wikitext is not in the export, so there is nothing to "
+            f"transform again. To re-apply the transformation after changing it, "
+            f"re-run the export, which fetches the wikitext from MediaWiki again."
+        )
 
     skipped = len(manifest.pages) - len(candidates)
 

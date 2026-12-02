@@ -16,6 +16,8 @@ separate Wiki.js sites.
   on its own, so a failure never forces you to start over.
 - **Wiki.js 2 and 3** — the two expose different kinds of API; the version is
   detected automatically, or pinned with `WIKIJS_API_VERSION`.
+- **Galleries are kept** — the files inside a MediaWiki `<gallery>` become
+  ordinary links, instead of being dropped with the tag Pandoc cannot read
 - **Multi-site aware** — a Wiki.js 3 server hosting one site per hostname takes
   `--site-id` / `--site-hostname` to choose the destination.
 - **Section selection** — import only the pages reachable from a hub page, or
@@ -312,7 +314,7 @@ src/lib/
   slugify.py              paths and filenames
   logger.py               logging, CSV error log
 src/models/               WikiPage, ImageAsset, Checkpoint, MigrationReport
-tests/                    153 tests, no live server needed
+tests/                    162 tests, no live server needed
 ```
 
 ## Tests
@@ -352,6 +354,16 @@ or it lacks `pages:write` / `assets:write` (Wiki.js 3) or `write:pages` /
 **Tags are dropped or a tagged page fails** — writing tags needs the
 `write:tags` permission in addition to `pages:write`. The tool omits the field
 entirely for a page with no tags, so a token without it still imports.
+
+**`.txt is a page extension on this site`** (Wiki.js 3) — Wiki.js reserves the
+extensions listed in a site's *Page Extensions* for pages, so a file using one
+cannot be uploaded as an attachment. The default list is `md, html, txt`, which
+blocks every `.txt` attachment a MediaWiki export carries. Remove the clashing
+extension in *Administration → (the site) → Generale → URL Handling → Page
+Extensions* and re-run with `--images-only`. The import names every clashing
+extension in one line at the end of the upload phase. The tool cannot change
+the setting itself: it is an administrative route, and a personal access token
+is refused on all of them.
 
 **Wiki.js 3: an uploaded image 404s at `/_files/...`** — that path is right;
 Wiki.js resolves the site from the hostname and then judges the request against

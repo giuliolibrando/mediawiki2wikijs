@@ -70,6 +70,28 @@ refusal still shows the route is there.
   URL in a page's markdown to the one the target really serves - taken from the
   manifest, so a file the server renamed is followed - and does it before the
   content hash is taken, so an unchanged page still compares equal on a re-run.
+- **Every file inside a `<gallery>` was dropped.** Pandoc does not know the
+  MediaWiki tag and passes it through as raw HTML, so the files it showed never
+  became links - 13 of them across 5 pages of a real 76-page wiki, images and
+  attachments alike. Galleries are now expanded into ordinary `[[File:...]]`
+  links before Pandoc runs, so their contents follow the same path as every
+  other file: embedded when they are images, linked when they are not.
+- **`[[Media:...]]` links pointed at pages that do not exist.** MediaWiki's
+  `Media:` namespace links straight to a file, and Pandoc keeps the prefix in
+  the target, so `[[Media:note.pdf]]` was resolved as the title of a page and
+  became `/media-note-pdf`. They now resolve to the asset, always as a link
+  and never as an embed - that being the whole difference between `File:` and
+  `Media:` - including an image Pandoc produced for one nested in a `File:`
+  caption. 14 such links in a real 76-page wiki.
+- **A plain link naming an exported file now points at it.** Pandoc writes a
+  link rather than an image wherever an image cannot carry what the wikitext
+  put in it, and the bare file name it leaves behind resolved to nothing.
+- **`transform.py --force` corrupted the export.** A page is converted from
+  its wikitext and the export keeps only the result, so a page already in
+  markdown has nothing left to convert; running the wikitext converter over it
+  again stripped a few more links and images on every pass. `--force` now
+  leaves those pages untouched and says that re-exporting is what re-applies a
+  changed transformation, because that fetches the wikitext again.
 - **A page could be lost on export.** MediaWiki capitalises only the first
   letter of a title, so "Problematiche Spot" and "Problematiche spot" are two
   pages there, while both reduced to one file name - one overwriting the other
