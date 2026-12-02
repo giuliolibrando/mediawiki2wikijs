@@ -16,6 +16,8 @@ separate Wiki.js sites.
   on its own, so a failure never forces you to start over.
 - **Wiki.js 2 and 3** — the two expose different kinds of API; the version is
   detected automatically, or pinned with `WIKIJS_API_VERSION`.
+- **Code blocks survive** — space-indented wikitext becomes a real code
+  block, not a run of inline code spans full of non-breaking spaces
 - **Galleries are kept** — the files inside a MediaWiki `<gallery>` become
   ordinary links, instead of being dropped with the tag Pandoc cannot read
 - **Multi-site aware** — a Wiki.js 3 server hosting one site per hostname takes
@@ -314,7 +316,7 @@ src/lib/
   slugify.py              paths and filenames
   logger.py               logging, CSV error log
 src/models/               WikiPage, ImageAsset, Checkpoint, MigrationReport
-tests/                    174 tests, no live server needed
+tests/                    179 tests, no live server needed
 ```
 
 ## Tests

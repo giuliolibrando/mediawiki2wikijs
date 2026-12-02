@@ -78,6 +78,19 @@ refusal still shows the route is there.
   URL in a page's markdown to the one the target really serves - taken from the
   manifest, so a file the server renamed is followed - and does it before the
   content hash is taken, so an unchanged page still compares equal on a re-run.
+- **Space-indented blocks came out as unreadable runs of inline code.** A
+  MediaWiki line beginning with a space is preformatted - how most wikis hold
+  a shell session or a block of SQL - but Pandoc's reader makes a paragraph of
+  inline code spans joined by hard line breaks out of it, with every space
+  replaced by a non-breaking space. What the wiki showed as a neat box became
+  a wall of wrapped, run-together text. Such blocks are now wrapped in
+  `<syntaxhighlight>` before Pandoc runs, which it does read as a code block,
+  leaving regions that are already literal (`<pre>`, `<nowiki>`, `<source>`,
+  `<syntaxhighlight>`, `<code>`, `<math>`) untouched. That tag rather than
+  `<pre>` because Pandoc writes it as a fenced block, and two fenced blocks
+  stay two: written as indented code, a blank line between them does not
+  separate them and the wiki's two boxes would become one. This affected 46 of the
+  76 pages of a real wiki: 393 blocks, 3134 lines.
 - **Every file inside a `<gallery>` was dropped.** Pandoc does not know the
   MediaWiki tag and passes it through as raw HTML, so the files it showed never
   became links - 13 of them across 5 pages of a real 76-page wiki, images and

@@ -66,6 +66,12 @@ FILE_ALIAS_RE = re.compile(
 # out images and attachments that pages did reference.
 GALLERY_RE = re.compile(r'<gallery\b[^>]*>(.*?)</gallery>', re.IGNORECASE | re.DOTALL)
 
+# Regions whose contents are literal and must not be reinterpreted.
+VERBATIM_RE = re.compile(
+    r'<(pre|nowiki|source|syntaxhighlight|code|math)\b[^>]*>.*?</\1\s*>',
+    re.IGNORECASE | re.DOTALL,
+)
+
 # MediaWiki's Media: namespace links straight to a file rather than to the
 # file's description page, and Pandoc keeps the prefix in the link target:
 # [[Media:note.pdf|Note]] comes out as [Note](Media:note.pdf). Left alone it
@@ -243,7 +249,68 @@ class ContentTransformer:
         here too, for the same reason: into the file links Pandoc does
         understand, rather than being dropped with everything they showed.
         """
-        return FILE_ALIAS_RE.sub('[[File:', self.expand_galleries(wikitext or ''))
+        text = self.wrap_preformatted_blocks(wikitext or '')
+        return FILE_ALIAS_RE.sub('[[File:', self.expand_galleries(text))
+
+    @staticmethod
+    def wrap_preformatted_blocks(wikitext: str) -> str:
+        """Turn space-indented blocks into the ``<pre>`` they stand for.
+
+        A MediaWiki line beginning with a space is preformatted - how most
+        wikis hold a shell session or a block of SQL. Pandoc's reader does not
+        make a code block of it: it produces a paragraph of inline code spans
+        joined by hard line breaks, with every space inside them replaced by a
+        non-breaking space. Rendered, that is a wall of wrapped, run-together
+        text where the wiki had a neat box, and it is unreadable for anything
+        as wide as a SQL statement.
+
+        Wrapping each run in ``<pre>`` first gives Pandoc something it does
+        read as a code block. Regions that are already literal are left alone,
+        so a ``<pre>`` or ``<nowiki>`` holding indented lines is untouched.
+        """
+        if not wikitext:
+            return ''
+
+        def convert(segment: str) -> str:
+            out: List[str] = []
+            run: List[str] = []
+
+            def flush():
+                if run:
+                    # MediaWiki eats exactly one leading space; the rest is
+                    # the block's own indentation and has to survive.
+                    body = '\n'.join(line[1:] for line in run)
+                    # syntaxhighlight rather than pre: Pandoc writes it as a
+                    # fenced block, and two fenced blocks stay two. Written as
+                    # indented blocks instead, a blank line between them does
+                    # not separate them and the wiki's two boxes become one.
+                    # "text" because the language is not known - it asks for
+                    # no highlighting rather than guessing wrong.
+                    out.append(
+                        f'<syntaxhighlight lang="text">\n{body}\n</syntaxhighlight>'
+                    )
+                    run.clear()
+
+            for line in segment.split('\n'):
+                if line.startswith(' '):
+                    run.append(line)
+                else:
+                    flush()
+                    out.append(line)
+
+            flush()
+            return '\n'.join(out)
+
+        # Walk the text, converting only outside the verbatim regions.
+        pieces = []
+        last = 0
+        for match in VERBATIM_RE.finditer(wikitext):
+            pieces.append(convert(wikitext[last:match.start()]))
+            pieces.append(match.group(0))
+            last = match.end()
+        pieces.append(convert(wikitext[last:]))
+
+        return ''.join(pieces)
 
     @staticmethod
     def expand_galleries(wikitext: str) -> str:

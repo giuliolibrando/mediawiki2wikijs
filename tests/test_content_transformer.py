@@ -371,3 +371,58 @@ def test_a_media_image_stays_a_link_rather_than_becoming_an_embed():
 
     assert out.startswith('[')
     assert not out.startswith('![')
+
+
+# -------------------------------------------------- space-indented pre blocks
+
+def test_space_indented_lines_become_a_code_block():
+    # Pandoc otherwise makes a paragraph of inline code spans out of these,
+    # joined by hard breaks and with every space turned into a non-breaking
+    # one - a wall of wrapped text where the wiki had a neat box.
+    transformer = ContentTransformer()
+
+    out = transformer.wrap_preformatted_blocks(' DELETE FROM x;\n commit;\n')
+
+    assert out == ('<syntaxhighlight lang="text">\n'
+                   'DELETE FROM x;\ncommit;\n</syntaxhighlight>\n')
+
+
+def test_a_blank_line_ends_a_preformatted_block():
+    transformer = ContentTransformer()
+
+    out = transformer.wrap_preformatted_blocks(' one\n\n two\n')
+
+    # Two blocks, and fenced so that they stay two: written as indented code,
+    # a blank line between them would not separate them.
+    assert out.count('<syntaxhighlight') == 2
+
+
+def test_preformatted_keeps_indentation_beyond_the_first_space():
+    # MediaWiki eats exactly one space; the rest is the block's own layout.
+    transformer = ContentTransformer()
+
+    out = transformer.wrap_preformatted_blocks(' def f():\n     return 1\n')
+
+    assert '\ndef f():\n    return 1\n' in out
+
+
+def test_an_existing_verbatim_region_is_left_alone():
+    transformer = ContentTransformer()
+    source = '<nowiki>\n indented inside nowiki\n</nowiki>\n'
+
+    assert transformer.wrap_preformatted_blocks(source) == source
+
+
+def test_preformatted_survives_the_whole_pipeline_without_nbsp(transformer):
+
+    page = WikiPage(
+        id='1', title='T', namespace='Main',
+        content='Intro\n\n SELECT a, b FROM t;\n COMMIT;\n',
+    )
+
+    transformer.transform_page(page)
+
+    assert '\xa0' not in page.content           # no non-breaking spaces
+    assert '`SELECT' not in page.content        # not an inline code span
+    assert '```' in page.content
+    assert 'SELECT a, b FROM t;' in page.content
