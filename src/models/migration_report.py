@@ -61,6 +61,10 @@ class MigrationReport:
             page_title: Page title for reference
             error_type: Type of error (e.g., "parse_error", "network_error")
             error_message: Detailed error message
+
+        Note:
+            This only records the error. Counters (pages_failed) are owned by
+            the caller, so that a single failure is never counted twice.
         """
         self.errors.append({
             "timestamp": datetime.now().isoformat(),
@@ -69,7 +73,6 @@ class MigrationReport:
             "error_type": error_type,
             "error_message": error_message
         })
-        self.pages_failed += 1
 
     def add_warning(self, page_id: str, page_title: str, warning_type: str, warning_message: str):
         """Record a warning.

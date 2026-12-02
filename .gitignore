@@ -32,9 +32,11 @@ ENV/
 
 # Export output
 export_output/
+export_output*/
 
-# Checkpoint files
+# Checkpoint files (one per operation since 0.10.0)
 .checkpoint
+.checkpoint-*
 *.checkpoint
 
 # Testing
@@ -54,6 +56,10 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs and per-run reports
 *.log
 export_errors.csv
+import_errors.csv
+transform_errors.csv
+errors.csv
+*_report.json

@@ -26,15 +26,18 @@ class WikiPage:
         modified_at: Last modification timestamp
         author: Last contributor username
         revision_id: MediaWiki revision ID
-        path: Local filesystem path (relative) after export
+        path: Wiki.js target path (slug) after transformation
         wikijs_id: Wiki.js page ID after import
+        content_format: "wikitext" (raw MediaWiki) or "markdown" (transformed)
+        source_file: Relative path of the exported markdown file
+        image_mapping: Mapping of original image filename -> exported filename
     """
 
     id: str
     title: str
     namespace: str
     content: str
-    url: str
+    url: str = ""
     categories: List[str] = field(default_factory=list)
     links: List[str] = field(default_factory=list)
     images: List[str] = field(default_factory=list)
@@ -44,13 +47,14 @@ class WikiPage:
     revision_id: Optional[str] = None
     path: Optional[str] = None
     wikijs_id: Optional[str] = None
+    content_format: str = "wikitext"
+    source_file: Optional[str] = None
+    image_mapping: dict = field(default_factory=dict)
 
     def __post_init__(self):
         """Validate required fields."""
         if not self.title:
             raise ValueError("Page title cannot be empty")
-        if not self.url:
-            raise ValueError("Page URL cannot be empty")
         if self.content is None:
             raise ValueError("Page content cannot be None (use empty string for empty pages)")
 
@@ -60,8 +64,7 @@ class WikiPage:
 
     def is_transformed(self) -> bool:
         """Check if page content has been transformed to markdown."""
-        # Heuristic: markdown has been converted if path is set
-        return bool(self.path)
+        return self.content_format == "markdown"
 
     def is_imported(self) -> bool:
         """Check if page has been imported to Wiki.js."""
