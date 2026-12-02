@@ -32,6 +32,7 @@ SITE_ID = '11111111-2222-3333-4444-555555555555'
 API = f"{BASE}{V3_API_PATH}"
 SITES_URL = f"{API}/sites"
 PAGES_URL = f"{API}/sites/{SITE_ID}/pages"
+SEARCH_URL = f"{API}/sites/{SITE_ID}/pages/search"
 ASSETS_URL = f"{API}/sites/{SITE_ID}/assets"
 
 # What Wiki.js 3 answers a write made with an API key instead of a token.
@@ -44,6 +45,15 @@ NEEDS_TOKEN = {
         'than for a user, so they cannot be used for this - use a personal access '
         'token instead.'
     ),
+}
+
+
+# What an administrative route answers a personal access token.
+NEEDS_API_KEY = {
+    'ok': False,
+    'error': 'ForbiddenError',
+    'statusCode': 403,
+    'message': 'This endpoint cannot be used with a personal access token.',
 }
 
 
@@ -102,11 +112,19 @@ def test_detect_reports_every_endpoint_it_tried():
 
 
 @responses.activate
-def test_a_rejected_credential_is_not_mistaken_for_a_wrong_version():
+def test_a_refused_credential_still_proves_the_rest_api_is_there():
+    # Listing the sites is administrative: an API key gets 200 and a personal
+    # access token 403. Only a 404 means there is no REST API to talk to.
     responses.get(SITES_URL, json={'message': 'Unauthorized'}, status=401)
 
-    with pytest.raises(WikiJsAuthError):
-        detect_api_version(BASE, 'key')
+    assert detect_api_version(BASE, 'key') == (3, V3_API_PATH)
+
+
+@responses.activate
+def test_a_personal_access_token_does_not_look_like_a_wrong_version():
+    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
+
+    assert detect_api_version(BASE, 'token') == (3, V3_API_PATH)
 
 
 # ------------------------------------------------------------------ Wiki.js 2
@@ -349,23 +367,26 @@ def test_v3_create_page_reports_a_duplicate_path_rather_than_raising():
 
 @responses.activate
 def test_v3_page_index_is_keyed_by_lowercase_path_and_filtered_by_locale():
-    responses.get(PAGES_URL, json=[
-        {'id': 'a', 'path': 'Foo/Bar', 'title': 'Foo', 'locale': 'it'},
-        {'id': 'b', 'path': 'other', 'title': 'Other', 'locale': 'en'},
-    ])
+    # The locale filter is applied by the server, through `locales`.
+    responses.get(SEARCH_URL, json={
+        'results': [{'id': 'a', 'path': 'Foo/Bar', 'title': 'Foo', 'locale': 'it'}],
+        'totalHits': 1,
+    })
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
     index = client.build_page_index()
 
+    assert 'locales=it' in responses.calls[-1].request.url
     assert set(index) == {'foo/bar'}
     assert index['foo/bar']['id'] == 'a'
 
 
 @responses.activate
 def test_v3_get_page_by_path_resolves_through_one_listing():
-    responses.get(PAGES_URL, json=[
-        {'id': 'a', 'path': 'foo', 'title': 'Foo', 'locale': 'it'},
-    ])
+    responses.get(SEARCH_URL, json={
+        'results': [{'id': 'a', 'path': 'foo', 'title': 'Foo', 'locale': 'it'}],
+        'totalHits': 1,
+    })
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
 
@@ -377,9 +398,10 @@ def test_v3_get_page_by_path_resolves_through_one_listing():
 
 @responses.activate
 def test_v3_page_listing_strips_a_leading_locale_segment():
-    responses.get(PAGES_URL, json=[
-        {'id': 'a', 'path': 'it/foo', 'title': 'Foo', 'locale': 'it'},
-    ])
+    responses.get(SEARCH_URL, json={
+        'results': [{'id': 'a', 'path': 'it/foo', 'title': 'Foo', 'locale': 'it'}],
+        'totalHits': 1,
+    })
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
 
@@ -524,3 +546,73 @@ def test_factory_rejects_an_unknown_version():
 
 def test_duplicate_detection_ignores_unrelated_failures():
     assert not OperationResult(succeeded=False, message='ERR_PAGE_TITLE_MISSING').is_duplicate
+
+
+# ------------------------------------- Wiki.js 3 with a personal access token
+
+@responses.activate
+def test_v3_connect_uses_the_configured_site_when_it_cannot_list_them():
+    # A token may write pages but not list sites; the site id stands in.
+    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
+    responses.get(SEARCH_URL, json={'results': [], 'totalHits': 0})
+
+    client = WikiJsClientV3(BASE, 'token', site_id=SITE_ID)
+    client.connect()
+
+    assert client.site_id == SITE_ID
+
+
+@responses.activate
+def test_v3_connect_without_a_site_id_says_to_configure_one():
+    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
+
+    with pytest.raises(WikiJsError) as excinfo:
+        WikiJsClientV3(BASE, 'token').connect()
+
+    assert 'WIKIJS_SITE_ID' in str(excinfo.value)
+
+
+@responses.activate
+def test_v3_connect_rejects_a_site_id_that_is_not_there():
+    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
+    responses.get(SEARCH_URL, status=404, json={'message': 'Site not found'})
+
+    with pytest.raises(WikiJsError) as excinfo:
+        WikiJsClientV3(BASE, 'token', site_id=SITE_ID).connect()
+
+    assert SITE_ID in str(excinfo.value)
+
+
+@responses.activate
+def test_an_admin_route_refusing_a_token_is_not_reported_as_a_permission():
+    responses.get(SITES_URL, status=403, json=NEEDS_API_KEY)
+
+    with pytest.raises(WikiJsAuthError) as excinfo:
+        WikiJsClientV3(BASE, 'token').list_sites()
+
+    message = str(excinfo.value)
+    assert 'administrative route' in message
+    assert 'WIKIJS_SITE_ID' in message
+
+
+@responses.activate
+def test_v3_page_listing_pages_through_every_result():
+    # "List all pages" is documented as not implemented and always answers an
+    # empty list, so the index comes from search - which caps a page at 100.
+    first = [{'id': str(n), 'path': f'p{n:03}', 'locale': 'en'} for n in range(100)]
+    second = [{'id': '100', 'path': 'p100', 'locale': 'en'}]
+    responses.get(SEARCH_URL, json={'results': first, 'totalHits': 101})
+    responses.get(SEARCH_URL, json={'results': second, 'totalHits': 101})
+
+    pages = WikiJsClientV3(BASE, 'key', site_id=SITE_ID).list_pages()
+
+    assert len(pages) == 101
+    assert 'offset=100' in responses.calls[-1].request.url
+
+
+@responses.activate
+def test_v3_page_listing_stops_on_a_short_page():
+    responses.get(SEARCH_URL, json={'results': [{'id': 'a', 'path': 'a'}], 'totalHits': 1})
+
+    assert len(WikiJsClientV3(BASE, 'key', site_id=SITE_ID).list_pages()) == 1
+    assert len(responses.calls) == 1

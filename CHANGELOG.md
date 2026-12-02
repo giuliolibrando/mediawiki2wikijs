@@ -48,8 +48,28 @@ Authentication*, create one under *Account → Personal Access Tokens* with the
 `pages:write` and `assets:write` scopes - instead of reporting it as a
 permission problem.
 
+#### The two Wiki.js 3 credentials reach disjoint parts of the API
+A personal access token may write pages and assets but cannot use an
+administrative route, whatever its scopes and whatever the user's role; an API
+key is the mirror image. `connect()` therefore falls back to the configured
+`WIKIJS_SITE_ID` when listing the sites is refused, verifying it directly
+instead, and says so when no site id is set. `detect_api_version()` treats any
+answer other than 404 from `GET /_api/sites` as proof of a REST API, since a
+refusal still shows the route is there.
+
 ### Fixed
 
+- **Wiki.js 3 saw no existing pages, so every run recreated them.**
+  `GET /_api/sites/{siteId}/pages` is documented as "not implemented yet -
+  always answers with an empty list". The page index now comes from
+  `GET /_api/sites/{siteId}/pages/search`, paged 100 at a time and filtered by
+  locale on the server, which restores the unchanged/updated distinction.
+- **Images 404'd on Wiki.js 3.** The export has no server to ask, so the
+  transform writes a neutral `/<folder>/<file>`; Wiki.js 2 serves exactly that
+  while Wiki.js 3 serves it below `/_files`. The import now rewrites each asset
+  URL in a page's markdown to the one the target really serves - taken from the
+  manifest, so a file the server renamed is followed - and does it before the
+  content hash is taken, so an unchanged page still compares equal on a re-run.
 - **A page could be lost on export.** MediaWiki capitalises only the first
   letter of a title, so "Problematiche Spot" and "Problematiche spot" are two
   pages there, while both reduced to one file name - one overwriting the other

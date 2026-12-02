@@ -54,6 +54,12 @@ V3_FILES_PATH = '/_files'
 # no amount of group permissions will fix it, so it gets its own message.
 V3_NEEDS_USER_TOKEN = 'use a personal access token instead'
 
+# The mirror image: an administrative route refusing a personal access token.
+# The two credentials reach disjoint parts of the API - an API key may list the
+# sites but not write a page, a token may write a page but not list the sites -
+# so neither of these is a permission that can be granted.
+V3_NEEDS_API_KEY = 'cannot be used with a personal access token'
+
 # Wiki.js 2.x numeric error codes (server/helpers/error.js)
 V2_ERR_PAGE_DUPLICATE_CREATE = 6002
 V2_ERR_PAGE_NOT_FOUND = 6003
@@ -279,6 +285,16 @@ class BaseWikiJsClient:
             body = str((response.json() or {}).get('message') or '')
         except ValueError:
             body = response.text[:300]
+
+        if V3_NEEDS_API_KEY in body:
+            return (
+                f"Wiki.js refused the request (HTTP {response.status_code}): {body}\n"
+                "This is an administrative route, which a personal access token "
+                "cannot reach whatever its scopes. Set WIKIJS_SITE_ID to the site "
+                "you are importing into so that the site does not have to be looked "
+                "up, or use an API key (Administration -> API) for read-only work "
+                "such as --list-sites."
+            )
 
         if V3_NEEDS_USER_TOKEN in body:
             return (
@@ -742,8 +758,26 @@ class WikiJsClientV3(BaseWikiJsClient):
     # ------------------------------------------------------------- discovery
 
     def connect(self) -> Dict[str, Any]:
-        """Verify the token and resolve the target site UUID."""
-        sites = self.list_sites()
+        """Verify the credential and resolve the target site UUID."""
+        try:
+            sites = self.list_sites()
+        except WikiJsAuthError as exc:
+            # Listing the sites is an administrative route, closed to a personal
+            # access token - which is the credential that can actually write. So
+            # the usual case is that the site cannot be looked up and must have
+            # been configured; verify that one instead of failing here.
+            if V3_NEEDS_API_KEY not in str(exc):
+                raise
+            if not self.site_id:
+                raise WikiJsError(
+                    "This credential is a personal access token, which cannot list "
+                    "the sites of the server, so the destination site cannot be "
+                    "discovered. Set WIKIJS_SITE_ID (or pass --site-id) to the site "
+                    "to import into. Its id is in the Wiki.js admin area under "
+                    "Sites, or run --list-sites with an API key."
+                ) from exc
+            return self._connect_to_configured_site()
+
         if not sites:
             raise WikiJsError("Wiki.js 3 reported no sites; cannot determine the target site.")
 
@@ -796,6 +830,30 @@ class WikiJsClientV3(BaseWikiJsClient):
         )
         return {'api_version': 3, 'site_id': self.site_id, 'site': site}
 
+    def _connect_to_configured_site(self) -> Dict[str, Any]:
+        """Confirm the configured site exists, without listing the sites.
+
+        Asking it for its pages is the cheapest route a personal access token
+        can reach that proves both the credential and the site id, so a wrong
+        id is reported now rather than as a failure on the first page.
+        """
+        try:
+            self.rest('GET', self._site_path('/pages/search'), params={'limit': 1})
+        except WikiJsPageNotFound as exc:
+            raise WikiJsError(
+                f"No site with id '{self.site_id}' on this server "
+                f"(or this token cannot reach it): {exc}"
+            ) from exc
+
+        self.site_title = None
+        self._page_index = None
+        self.logger.info(
+            f"Connected to Wiki.js 3 (REST API at {self.api_path}) on {self.url}, "
+            f"site [{self.site_id}] (configured; a personal access token cannot "
+            f"list the sites to name it)"
+        )
+        return {'api_version': 3, 'site_id': self.site_id, 'site': {'id': self.site_id}}
+
     def list_sites(self) -> List[Dict[str, Any]]:
         """List the sites hosted by this Wiki.js 3 server.
 
@@ -817,24 +875,51 @@ class WikiJsClientV3(BaseWikiJsClient):
 
     # --------------------------------------------------------------- pages
 
+    # Wiki.js caps a search page at 100 results.
+    SEARCH_PAGE_SIZE = 100
+
     def list_pages(self, locale: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Every page of the target site, newest API shape normalised.
+        """Every page of the target site, in one normalised shape.
 
-        The REST listing returns all locales; it is filtered here so that the
-        path index cannot match a page of another language.
+        This goes through the search route rather than
+        ``GET /sites/{siteId}/pages``: that one is documented as "not
+        implemented yet - always answers with an empty list", and an empty
+        index would make every page look new, so a second import would try to
+        create them all again. A search with no query is filtered only by what
+        is passed, which here is the locale, and is paged 100 at a time.
         """
-        pages = self.rest('GET', self._site_path('/pages'))
-        if not isinstance(pages, list):
-            return []
-
         wanted = (locale or self.locale or '').lower()
-        result = []
-        for page in pages:
-            if page.get('id') is None:
-                continue
-            if wanted and (page.get('locale') or '').lower() not in ('', wanted):
-                continue
-            result.append({**page, 'id': str(page['id']), 'path': self._clean_path(page.get('path'))})
+        params: Dict[str, Any] = {
+            'limit': self.SEARCH_PAGE_SIZE,
+            'orderBy': 'path',
+            'orderByDirection': 'asc',
+        }
+        if wanted:
+            params['locales'] = wanted
+
+        result: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            payload = self.rest(
+                'GET', self._site_path('/pages/search'), params={**params, 'offset': offset},
+            )
+            batch = (payload or {}).get('results') or []
+            for page in batch:
+                if page.get('id') is None:
+                    continue
+                result.append({
+                    **page,
+                    'id': str(page['id']),
+                    'path': self._clean_path(page.get('path')),
+                })
+
+            total = (payload or {}).get('totalHits')
+            offset += len(batch)
+            if not batch or (isinstance(total, int) and offset >= total):
+                break
+            if offset > 100_000:          # a runaway pager must not loop forever
+                self.logger.warning("Stopped listing pages after 100000 results")
+                break
 
         self.logger.debug(f"Wiki.js reports {len(result)} existing pages for locale '{wanted}'")
         return result
@@ -1049,18 +1134,21 @@ def detect_api_version(
     failures = []
 
     probe3 = BaseWikiJsClient(url, api_key, verify_ssl=verify_ssl, timeout=timeout)
+    probe_url = f"{probe3.api_url}/sites"
     try:
-        sites = probe3.rest('GET', '/sites')
-        if isinstance(sites, list):
+        response = probe3.session.get(probe_url, timeout=timeout)
+    except requests.exceptions.RequestException as exc:
+        failures.append(f"v3 at {V3_API_PATH}: cannot reach {probe_url}: {exc}")
+    else:
+        # What matters is that the route exists, not that this credential may
+        # use it. Listing the sites is an administrative route: an API key gets
+        # 200, a personal access token 403, and neither answer comes from a
+        # server without a REST API - only a 404 does.
+        if response.status_code != 404:
             logger.info(f"Detected the Wiki.js 3 REST API at {V3_API_PATH}")
             return 3, V3_API_PATH
-        failures.append(f"v3 at {V3_API_PATH}: unexpected response {str(sites)[:120]}")
-    except WikiJsAuthError:
-        # The endpoint exists and answered; the credential is the problem.
-        raise
-    except WikiJsError as exc:
-        failures.append(f"v3 at {V3_API_PATH}: {exc}")
-        logger.debug(f"Wiki.js 3 REST probe failed: {exc}")
+        failures.append(f"v3 at {V3_API_PATH}: HTTP 404 for GET /sites")
+        logger.debug("No Wiki.js 3 REST API: GET /_api/sites answered 404")
 
     for path in (V2_GRAPHQL_PATH, V3_GRAPHQL_PATH):
         probe2 = BaseWikiJsClient(

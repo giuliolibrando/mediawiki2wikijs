@@ -193,3 +193,74 @@ def test_a_path_prefix_is_applied_to_every_generated_link(legacy_export, config)
     )
 
     assert '(/mediawiki/anagrafe-studenti)' in body
+
+
+# ------------------------------------------------- asset URLs at import time
+
+def test_retarget_assets_rewrites_only_link_targets():
+    from import_wikijs import retarget_assets
+
+    url_map = {'/mediawiki/logo.png': '/_files/mediawiki/logo.png'}
+    content = (
+        '![](/mediawiki/logo.png)\n'
+        '[doc](/mediawiki/logo.png "title")\n'
+        'The path /mediawiki/logo.png in prose stays as it is.\n'
+        '`/mediawiki/logo.png`\n'
+        '[other](/mediawiki/other.png)\n'
+    )
+
+    out = retarget_assets(content, url_map)
+
+    assert '![](/_files/mediawiki/logo.png)' in out
+    assert '[doc](/_files/mediawiki/logo.png "title")' in out
+    assert 'The path /mediawiki/logo.png in prose stays' in out
+    assert '`/mediawiki/logo.png`' in out
+    assert '[other](/mediawiki/other.png)' in out      # unknown target untouched
+
+
+def test_retarget_assets_is_a_no_op_without_a_map():
+    from import_wikijs import retarget_assets
+
+    assert retarget_assets('![](/mediawiki/x.png)', {}) == '![](/mediawiki/x.png)'
+
+
+def test_asset_url_map_prefers_the_name_the_server_stored(tmp_path):
+    from import_wikijs import build_asset_url_map
+    from src.lib.manifest import ExportManifest, ImageRecord
+    from src.lib.wikijs_client import WikiJsClientV3
+
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_image(ImageRecord(
+        original_filename='Logo.PNG', exported_filename='logo.png',
+        file='images/logo.png', source_url='', status='downloaded',
+        wikijs_path='/_files/mediawiki/logo-1.png',       # renamed on upload
+    ))
+    manifest.put_image(ImageRecord(
+        original_filename='Other.PNG', exported_filename='other.png',
+        file='images/other.png', source_url='', status='downloaded',
+    ))
+
+    client = WikiJsClientV3('https://wiki.example.com', 'token')
+    url_map = build_asset_url_map(manifest, client, 'mediawiki')
+
+    # The stored name wins over the one that was sent.
+    assert url_map['/mediawiki/logo.png'] == '/_files/mediawiki/logo-1.png'
+    # Not uploaded yet: fall back to where this server would serve it.
+    assert url_map['/mediawiki/other.png'] == '/_files/mediawiki/other.png'
+
+
+def test_asset_url_map_is_empty_for_wikijs_2(tmp_path):
+    # Wiki.js 2 serves an asset at exactly the path the export wrote.
+    from import_wikijs import build_asset_url_map
+    from src.lib.manifest import ExportManifest, ImageRecord
+    from src.lib.wikijs_client import WikiJsClientV2
+
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_image(ImageRecord(
+        original_filename='Logo.PNG', exported_filename='logo.png',
+        file='images/logo.png', source_url='', status='downloaded',
+    ))
+
+    client = WikiJsClientV2('https://wiki.example.com', 'key')
+
+    assert build_asset_url_map(manifest, client, 'mediawiki') == {}

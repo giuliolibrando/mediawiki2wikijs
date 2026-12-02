@@ -225,6 +225,13 @@ uploading a file does not. Put a **personal access token** in
 The token acts as the user who made it, with that user's groups and page rules,
 so the pages it writes are attributed to them.
 
+**The two credentials reach disjoint parts of the API.** A token may write
+pages and assets but not use an administrative route; an API key may list the
+sites but not write. Being a general administrator does not change this: Wiki.js
+refuses personal tokens on the administration area "whatever their scopes". So
+`--list-sites` needs an API key, and with a token the destination must be given
+as `WIKIJS_SITE_ID` (or `--site-id`), which the tool then verifies directly.
+
 ### Wiki.js 2: API key permissions
 
 Create the key under *Administration → API*. Its group needs:
@@ -305,7 +312,7 @@ src/lib/
   slugify.py              paths and filenames
   logger.py               logging, CSV error log
 src/models/               WikiPage, ImageAsset, Checkpoint, MigrationReport
-tests/                    146 tests, no live server needed
+tests/                    153 tests, no live server needed
 ```
 
 ## Tests
@@ -345,6 +352,19 @@ or it lacks `pages:write` / `assets:write` (Wiki.js 3) or `write:pages` /
 **Tags are dropped or a tagged page fails** — writing tags needs the
 `write:tags` permission in addition to `pages:write`. The tool omits the field
 entirely for a page with no tags, so a token without it still imports.
+
+**Wiki.js 3: an uploaded image 404s at `/_files/...`** — that path is right;
+Wiki.js resolves the site from the hostname and then judges the request against
+`read:assets`, answering "not readable" as 404 so a URL cannot be used to probe
+for files. If anonymous visitors get a 404 while signed-in ones see the image,
+the guests group simply has no read access to that site — the same reason an
+anonymous request for a page of it also 404s. Grant it in *Administration →
+Groups* if the wiki is meant to be public.
+
+**Wiki.js 3: `--list-sites` fails with a personal access token** — listing the
+sites is an administrative route, closed to tokens whatever their scopes and
+whatever the user's role. Read the site id from the admin area, or use an API
+key for that one command.
 
 **Wiki.js 3: pages land on the wrong site** — run `--list-sites` and pass
 `--site-id` or `--site-hostname`. The API answers on every hostname of the

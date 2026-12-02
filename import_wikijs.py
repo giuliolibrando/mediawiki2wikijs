@@ -191,6 +191,56 @@ Examples:
     return parser.parse_args()
 
 
+def build_asset_url_map(
+    manifest: ExportManifest,
+    client,
+    asset_folder: str,
+) -> Dict[str, str]:
+    """Map each asset URL written at export time to the one this server serves.
+
+    The export has no Wiki.js to ask, so the transform writes a neutral
+    ``/<folder>/<file>``. Where the file really lives is a property of the
+    target: Wiki.js 2 serves it at exactly that path, while Wiki.js 3 serves it
+    below ``/_files``. The real name is taken from the manifest, because Wiki.js
+    sanitises what it stores and an upload conflict can rename a file.
+
+    Returns:
+        Mapping of old URL -> new URL, holding only the ones that differ.
+    """
+    folder = (asset_folder or '').strip('/')
+    mapping: Dict[str, str] = {}
+
+    for record in manifest.images.values():
+        name = record.exported_filename or record.original_filename
+        if not name:
+            continue
+        written = '/' + '/'.join(part for part in (folder, name) if part)
+        served = record.wikijs_path or client.asset_url(name, folder or None)
+        if served and served != written:
+            mapping[written] = served
+
+    return mapping
+
+
+def retarget_assets(content: str, url_map: Dict[str, str]) -> str:
+    """Point a page's markdown links at the asset URLs this server serves."""
+    if not url_map or not content:
+        return content
+
+    # Match the target of a markdown link or image, so that a bare mention of
+    # the same text in prose or in a code block is left alone.
+    pattern = re.compile(r'(\]\()\s*(<?)([^)\s<>]+)(>?)([^)]*)(\))')
+
+    def replace(match: 're.Match[str]') -> str:
+        open_paren, lt, target, gt, rest, close = match.groups()
+        new_target = url_map.get(target)
+        if new_target is None:
+            return match.group(0)
+        return f"{open_paren}{lt}{new_target}{gt}{rest}{close}"
+
+    return pattern.sub(replace, content)
+
+
 def load_page_from_file(
     file_path: Path,
     storage: StorageManager,
@@ -699,6 +749,15 @@ def main():
                            "a lookup per page")
             existing_pages = None
 
+        # Where the images actually ended up, which only the target knows.
+        asset_url_map = build_asset_url_map(manifest, client, config.wikijs_asset_folder)
+        if asset_url_map:
+            logger.info(
+                f"Rewriting {len(asset_url_map)} asset URL(s) to the form this "
+                f"server serves (e.g. {next(iter(asset_url_map.items()))[0]} -> "
+                f"{next(iter(asset_url_map.items()))[1]})"
+            )
+
         logger.info(f"Importing {len(page_files)} page(s)...")
 
         interrupted = False
@@ -719,6 +778,10 @@ def main():
                     error_logger.log_error('', str(page_file), 'load_failed',
                                            'Could not read the exported file')
                     continue
+
+                # Before the hash is taken, so that a re-run of an unchanged
+                # page still compares equal.
+                page.content = retarget_assets(page.content, asset_url_map)
 
                 record = manifest.page_by_file(page.source_file or '')
 
