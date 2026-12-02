@@ -1,24 +1,32 @@
-"""Wiki.js GraphQL clients for the MediaWiki to Wiki.js migration tool.
+"""Wiki.js API clients for the MediaWiki to Wiki.js migration tool.
 
-Wiki.js 2.x and Wiki.js 3.x ("vega") expose incompatible GraphQL APIs:
+Wiki.js 2 and Wiki.js 3 do not merely differ in their schema: they expose two
+different *kinds* of API, so the version has to be settled before anything else.
 
 ===================  ==========================================  =========================================
-Operation            Wiki.js 2.x                                 Wiki.js 3.x
+Operation            Wiki.js 2.x (GraphQL on ``/graphql``)       Wiki.js 3.x (REST below ``/_api``)
 ===================  ==========================================  =========================================
-create a page        ``pages { create(...) }``                   ``createPage(..., siteId:, publishState:)``
-update a page        ``pages { update(id: Int!, ...) }``         ``updatePage(id: UUID!, patch: {...})``
-read a page          ``pages { singleByPath(path:, locale:) }``  ``pageByPath(siteId:, path:)``
-list pages           ``pages { list { ... } }``                  ``pages(limit:, locale:) { ... }``
-mutation result      ``responseResult { succeeded errorCode }``  ``operation { succeeded slug message }``
-upload an asset      REST ``POST /u`` (multipart)                ``uploadAssets(files: [Upload!]!)``
+create a page        ``pages { create(...) }``                   ``POST /sites/{siteId}/pages``
+update a page        ``pages { update(id: Int!, ...) }``         ``PATCH /sites/{siteId}/pages/{pageId}``
+move a page          part of ``update``                          ``PUT /sites/{siteId}/pages/{pageId}/path``
+read a page          ``pages { singleByPath(path:, locale:) }``  ``GET /sites/{siteId}/pages/{idOrHash}``
+list pages           ``pages { list { ... } }``                  ``GET /sites/{siteId}/pages``
+mutation result      ``responseResult { succeeded errorCode }``  ``{ok, message, page}``
+upload an asset      ``POST /u`` (multipart)                     ``POST /sites/{siteId}/assets`` (raw body)
 asset folders        ``assets { folders(parentFolderId:) }``     implicit, created from ``folderPath``
+serve an asset       ``/<folder>/<file>``                        ``/_files/<folder>/<file>``
 page identifier      integer                                     UUID
-GraphQL endpoint     ``/graphql``                                ``/_graphql``
+credential           API key                                     **personal access token**
 ===================  ==========================================  =========================================
 
-Both are implemented behind one interface so that ``import_wikijs.py`` does not
-care which server it talks to. Use :func:`create_wikijs_client` to build the
-right one, with ``api_version="auto"`` to probe the server.
+Wiki.js 3.7 dropped GraphQL altogether - the backend is Fastify, and the server
+publishes its own OpenAPI document at ``/_api/json`` (Swagger UI at ``/_api``).
+Writes additionally need a personal access token rather than an API key, because
+a page save records an author and an API key acts for a group, which has none.
+
+Both majors are implemented behind one interface so that ``import_wikijs.py``
+does not care which server it talks to. Use :func:`create_wikijs_client`, with
+``api_version="auto"`` to probe the server.
 """
 
 import json
@@ -32,10 +40,19 @@ import requests
 from .auth_manager import WikiJsAuthManager
 from .logger import setup_logger
 
-# Wiki.js mounts its GraphQL API on different paths per major version:
-# 2.x uses /graphql (Express), 3.x uses /_graphql (see server/core/servers.mjs).
+# Wiki.js 2 mounts GraphQL on /graphql (Express). Pre-release Wiki.js 3 builds
+# ("vega") served a GraphQL API on /_graphql; the released 3.x has none.
 V2_GRAPHQL_PATH = '/graphql'
 V3_GRAPHQL_PATH = '/_graphql'
+
+# Wiki.js 3 serves its REST API below /_api and its files below /_files.
+V3_API_PATH = '/_api'
+V3_FILES_PATH = '/_files'
+
+# Wiki.js 3 answers a write made with an API key rather than a personal access
+# token with this. It is a credential-*kind* error, not a permission error, and
+# no amount of group permissions will fix it, so it gets its own message.
+V3_NEEDS_USER_TOKEN = 'use a personal access token instead'
 
 # Wiki.js 2.x numeric error codes (server/helpers/error.js)
 V2_ERR_PAGE_DUPLICATE_CREATE = 6002
@@ -100,6 +117,7 @@ class BaseWikiJsClient:
 
     api_version: int = 0
     default_graphql_path: str = V2_GRAPHQL_PATH
+    default_api_path: str = V3_API_PATH
 
     def __init__(
         self,
@@ -111,6 +129,7 @@ class BaseWikiJsClient:
         site_id: Optional[str] = None,
         site_hostname: Optional[str] = None,
         graphql_path: Optional[str] = None,
+        api_path: Optional[str] = None,
         timeout_seconds: int = 300,
     ):
         """Initialise the client.
@@ -124,13 +143,15 @@ class BaseWikiJsClient:
             site_id: Wiki.js 3.x site UUID (resolved automatically if omitted)
             site_hostname: Wiki.js 3.x site hostname, an alternative to
                 ``site_id`` for a multi-site server
-            graphql_path: Override the GraphQL endpoint path (defaults to the
-                one of this client's API version)
+            graphql_path: Override the Wiki.js 2 GraphQL endpoint path
+            api_path: Override the Wiki.js 3 REST API base path
             timeout_seconds: Inactivity threshold before the session is refreshed
         """
         self.url = url.rstrip('/')
         self.graphql_path = '/' + (graphql_path or self.default_graphql_path).lstrip('/')
         self.graphql_url = f"{self.url}{self.graphql_path}"
+        self.api_path = '/' + (api_path or self.default_api_path).strip('/')
+        self.api_url = f"{self.url}{self.api_path}"
         self.api_key = api_key
         self.verify_ssl = verify_ssl
         self.timeout = timeout
@@ -217,9 +238,9 @@ class BaseWikiJsClient:
         if response.status_code == 404:
             raise WikiJsError(
                 f"No GraphQL endpoint at {self.graphql_url} (HTTP 404). "
-                "Wiki.js 2 serves GraphQL on /graphql and Wiki.js 3 on /_graphql; "
-                "if both are 404, check that the instance is running and that any "
-                "reverse proxy in front of it forwards POST requests to it."
+                "Only Wiki.js 2 serves GraphQL; Wiki.js 3 has a REST API below "
+                "/_api instead, so on a 3.x server this path is expected to 404 "
+                "- set WIKIJS_API_VERSION=3, or leave it on auto to be probed."
             )
 
         if response.status_code >= 500:
@@ -250,6 +271,112 @@ class BaseWikiJsClient:
             raise WikiJsError(f"Wiki.js returned no data for {operation_name}")
 
         return data
+
+    def _auth_hint(self, response: requests.Response) -> str:
+        """Explain an HTTP 401/403 in terms of the credential that caused it."""
+        body = ''
+        try:
+            body = str((response.json() or {}).get('message') or '')
+        except ValueError:
+            body = response.text[:300]
+
+        if V3_NEEDS_USER_TOKEN in body:
+            return (
+                f"Wiki.js refused the write (HTTP {response.status_code}): {body}\n"
+                "Wiki.js 3 records an author on every page and asset it saves, and an "
+                "API key acts for a group, which has none. Put a PERSONAL ACCESS TOKEN "
+                "in WIKIJS_API_KEY instead: in Wiki.js, enable them under "
+                "Administration -> Authentication, then create one under your account "
+                "(Account -> Personal Access Tokens) with the 'pages:write' and "
+                "'assets:write' scopes."
+            )
+
+        return (
+            f"Wiki.js rejected the credential (HTTP {response.status_code})"
+            f"{': ' + body if body else ''}. Check WIKIJS_API_KEY and that it grants "
+            "write access to pages and assets."
+        )
+
+    def rest(
+        self,
+        method: str,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        allow_status: Tuple[int, ...] = (),
+    ) -> Any:
+        """Call a Wiki.js 3 REST route below :attr:`api_path` and return its JSON.
+
+        Args:
+            method: HTTP method
+            path: Route below the API base, e.g. ``/sites``
+            json_body: Request body, sent as JSON
+            params: Query string parameters
+            allow_status: Error statuses to return as a parsed body instead of
+                raising, so that a caller can act on them - a create answering
+                409 for a page that already exists, say.
+
+        Raises:
+            WikiJsAuthError: on HTTP 401/403
+            WikiJsPageNotFound: on HTTP 404 for a route that exists
+            WikiJsError: on any other transport or API error
+        """
+        self.ensure_authenticated()
+
+        url = f"{self.api_url}/{path.lstrip('/')}"
+
+        try:
+            response = self.session.request(
+                method,
+                url,
+                json=json_body,
+                params=params,
+                timeout=self.timeout,
+            )
+        except requests.exceptions.RequestException as exc:
+            raise WikiJsError(f"Cannot reach Wiki.js at {url}: {exc}") from exc
+
+        if response.status_code in (401, 403):
+            raise WikiJsAuthError(self._auth_hint(response))
+
+        if response.status_code >= 500:
+            raise WikiJsError(
+                f"Wiki.js returned HTTP {response.status_code} for {method} {path}: "
+                f"{response.text[:300]}"
+            )
+
+        body: Any = None
+        if response.content:
+            try:
+                body = response.json()
+            except ValueError:
+                if response.ok:
+                    raise WikiJsError(
+                        f"Wiki.js returned a non-JSON response (HTTP "
+                        f"{response.status_code}) for {method} {path}: "
+                        f"{response.text[:300]}"
+                    )
+
+        if response.ok or response.status_code in allow_status:
+            return body
+
+        message = ''
+        if isinstance(body, dict):
+            message = str(body.get('message') or body.get('error') or '')
+        message = message or response.text[:300]
+
+        if response.status_code == 404:
+            # Distinguish "no such route" - the signal that this is not a
+            # Wiki.js 3 server at all - from "no such page".
+            if isinstance(body, dict) and body.get('error') == 'Not Found' and not body.get('ok'):
+                raise WikiJsError(
+                    f"No Wiki.js 3 REST API at {self.api_url} (HTTP 404 for "
+                    f"{method} {path}). Wiki.js 2 has no REST API; set "
+                    f"WIKIJS_API_VERSION=2 for a 2.x server."
+                )
+            raise WikiJsPageNotFound(message or f"{method} {path} -> 404")
+
+        raise WikiJsError(f"Wiki.js returned HTTP {response.status_code} for {method} {path}: {message}")
 
     # --------------------------------------------------------------- helpers
 
@@ -589,18 +716,34 @@ class WikiJsClientV2(BaseWikiJsClient):
 
 
 class WikiJsClientV3(BaseWikiJsClient):
-    """Client for Wiki.js 3.x ("vega")."""
+    """Client for Wiki.js 3.x.
+
+    Wiki.js 3.7 has no GraphQL API: the backend is Fastify and every operation
+    is an HTTP route below ``/_api``, described by the OpenAPI document the
+    server itself serves at ``/_api/json`` (Swagger UI at ``/_api``).
+
+    Writing requires a **personal access token**, not an API key. Wiki.js
+    answers a page or asset write made with an API key with HTTP 401 and
+    "API keys act for groups rather than for a user": saving a page records an
+    author, and a group has none. Create the token under the user's profile
+    (Account → Personal Access Tokens, enabled in Administration →
+    Authentication) with the ``pages:write`` and ``assets:write`` scopes, and
+    put it in ``WIKIJS_API_KEY``.
+    """
 
     api_version = 3
-    default_graphql_path = V3_GRAPHQL_PATH
+    default_api_path = V3_API_PATH
+
+    # Resolved by connect(); declared here so that a client used without
+    # connecting first fails on the missing site, not on a missing attribute.
+    site_title: Optional[str] = None
+    _page_index: Optional[Dict[str, Dict[str, Any]]] = None
+
+    # ------------------------------------------------------------- discovery
 
     def connect(self) -> Dict[str, Any]:
-        """Verify the API key and resolve the target site UUID."""
-        data = self.graphql(
-            'query Sites { sites { id hostname title isEnabled } }',
-            operation_name='Sites',
-        )
-        sites = data.get('sites') or []
+        """Verify the token and resolve the target site UUID."""
+        sites = self.list_sites()
         if not sites:
             raise WikiJsError("Wiki.js 3 reported no sites; cannot determine the target site.")
 
@@ -626,25 +769,30 @@ class WikiJsClientV3(BaseWikiJsClient):
                 )
             self.site_id = str(site['id'])
         else:
-            # Fall back to the site matching the URL the client was given.
+            # Fall back to the site served on the hostname the client was given.
+            # A catch-all site ("*") is not treated as a match: on a multi-site
+            # server it would silently swallow pages meant for a named site.
             host = self.url.split('://', 1)[-1].split('/', 1)[0].split(':', 1)[0]
             site = next(
                 (s for s in sites if (s.get('hostname') or '').lower() == host.lower()), None
             )
             if not site:
                 site = next((s for s in sites if s.get('isEnabled')), sites[0])
+                if len(sites) > 1:
+                    self.logger.warning(
+                        f"This Wiki.js 3 server hosts {len(sites)} sites and none is served "
+                        f"on '{host}'; defaulting to '{site.get('hostname')}' "
+                        f"[{site.get('id')}]. Set WIKIJS_SITE_ID (or pass --site-id / "
+                        f"--site-hostname) to choose. Sites: {known_sites()}"
+                    )
             self.site_id = str(site['id'])
-            if len(sites) > 1:
-                self.logger.warning(
-                    f"This Wiki.js 3 server hosts {len(sites)} sites and none matches "
-                    f"'{host}'; using '{site.get('hostname')}' [{self.site_id}]. "
-                    f"Pass --site-hostname or --site-id to choose. Sites: {known_sites()}"
-                )
 
         self.site_hostname = site.get('hostname')
+        self.site_title = site.get('title') or self.site_hostname
+        self._page_index = None
         self.logger.info(
-            f"Connected to Wiki.js 3 (API v3) at {self.url}, "
-            f"site '{site.get('title') or self.site_hostname}' [{self.site_id}]"
+            f"Connected to Wiki.js 3 (REST API at {self.api_path}) on {self.url}, "
+            f"site '{self.site_title}' [{self.site_id}]"
         )
         return {'api_version': 3, 'site_id': self.site_id, 'site': site}
 
@@ -652,61 +800,63 @@ class WikiJsClientV3(BaseWikiJsClient):
         """List the sites hosted by this Wiki.js 3 server.
 
         A multi-site Wiki.js 3 serves each site on its own hostname, but the
-        GraphQL API lives on the main instance only; the site a page goes to is
-        chosen with ``siteId``, not by changing the URL.
+        REST API answers on every one of them: the site a page goes to is
+        chosen by the ``siteId`` in the route, never by the hostname in
+        ``WIKIJS_URL``.
         """
-        data = self.graphql(
-            'query Sites { sites { id hostname title isEnabled } }',
-            operation_name='Sites',
-        )
-        return data.get('sites') or []
+        sites = self.rest('GET', '/sites')
+        return sites if isinstance(sites, list) else []
 
     def _require_site(self) -> str:
         if not self.site_id:
             self.connect()
         return str(self.site_id)
 
+    def _site_path(self, suffix: str) -> str:
+        return f"/sites/{self._require_site()}{suffix}"
+
+    # --------------------------------------------------------------- pages
+
     def list_pages(self, locale: Optional[str] = None) -> List[Dict[str, Any]]:
-        data = self.graphql(
-            """
-            query ListPages($locale: String) {
-              pages(locale: $locale, orderBy: PATH, orderByDirection: ASC) {
-                id
-                path
-                title
-                locale
-              }
-            }
-            """,
-            {'locale': locale or self.locale},
-            operation_name='ListPages',
-        )
-        pages = data.get('pages') or []
-        self.logger.debug(f"Wiki.js reports {len(pages)} existing pages")
-        return [{**p, 'id': str(p['id'])} for p in pages if p.get('id') is not None]
+        """Every page of the target site, newest API shape normalised.
+
+        The REST listing returns all locales; it is filtered here so that the
+        path index cannot match a page of another language.
+        """
+        pages = self.rest('GET', self._site_path('/pages'))
+        if not isinstance(pages, list):
+            return []
+
+        wanted = (locale or self.locale or '').lower()
+        result = []
+        for page in pages:
+            if page.get('id') is None:
+                continue
+            if wanted and (page.get('locale') or '').lower() not in ('', wanted):
+                continue
+            result.append({**page, 'id': str(page['id']), 'path': self._clean_path(page.get('path'))})
+
+        self.logger.debug(f"Wiki.js reports {len(result)} existing pages for locale '{wanted}'")
+        return result
+
+    def _clean_path(self, path: Optional[str]) -> str:
+        """Strip a leading locale segment, which some routes include."""
+        clean = (path or '').strip('/')
+        prefix = f"{(self.locale or '').lower()}/"
+        if prefix != '/' and clean.lower().startswith(prefix):
+            clean = clean[len(prefix):]
+        return clean
 
     def get_page_by_path(self, path: str, locale: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        site_id = self._require_site()
-        full_path = f"{locale or self.locale}/{path.strip('/')}"
-        try:
-            data = self.graphql(
-                """
-                query GetPage($siteId: UUID!, $path: String!) {
-                  pageByPath(siteId: $siteId, path: $path) {
-                    id
-                    path
-                    title
-                    content
-                  }
-                }
-                """,
-                {'siteId': site_id, 'path': full_path},
-                operation_name='GetPage',
-            )
-            page = data.get('pageByPath')
-            return {**page, 'id': str(page['id'])} if page else None
-        except WikiJsPageNotFound:
-            return None
+        """Look a page up by path.
+
+        Wiki.js 3 addresses a single page by UUID or by the hash of its path,
+        not by the path itself, so this resolves the path through the site's
+        page listing (cached for the life of the client).
+        """
+        if self._page_index is None:
+            self._page_index = self.build_page_index(locale=locale)
+        return self._page_index.get(path.strip('/').lower())
 
     def create_page(
         self,
@@ -720,38 +870,24 @@ class WikiJsClientV3(BaseWikiJsClient):
         editor: str = 'markdown',
         **_ignored,
     ) -> OperationResult:
-        data = self.graphql(
-            """
-            mutation CreatePage(
-              $content: String!, $description: String!, $editor: String!,
-              $locale: String!, $path: String!, $publishState: PagePublishState!,
-              $siteId: UUID!, $tags: [String!], $title: String!
-            ) {
-              createPage(
-                content: $content, description: $description, editor: $editor,
-                isBrowsable: true, isSearchable: true,
-                locale: $locale, path: $path, publishState: $publishState,
-                siteId: $siteId, tags: $tags, title: $title
-              ) {
-                operation { succeeded slug message }
-                page { id path title }
-              }
-            }
-            """,
-            {
-                'content': content,
-                'description': description or f"Migrated from MediaWiki: {title}",
-                'editor': editor,
-                'locale': locale or self.locale,
-                'path': path.strip('/'),
-                'publishState': 'published' if is_published else 'draft',
-                'siteId': self._require_site(),
-                'tags': tags or [],
-                'title': title,
-            },
-            operation_name='CreatePage',
+        body = {
+            'path': path.strip('/'),
+            'title': title,
+            'editor': editor,
+            'content': content,
+            'description': description or f"Migrated from MediaWiki: {title}",
+            'locale': locale or self.locale,
+            'publishState': 'published' if is_published else 'draft',
+            'isBrowsable': True,
+            'isSearchable': True,
+        }
+        if tags:
+            body['tags'] = list(tags)
+
+        payload = self.rest(
+            'POST', self._site_path('/pages'), json_body=body, allow_status=(409,)
         )
-        return self._to_result(data.get('createPage') or {})
+        return self._to_result(payload)
 
     def update_page(
         self,
@@ -766,40 +902,39 @@ class WikiJsClientV3(BaseWikiJsClient):
         editor: str = 'markdown',
         **_ignored,
     ) -> OperationResult:
-        # Wiki.js 3 takes a patch object and does not move pages on update;
-        # `path` is therefore not part of the patch (see movePage for that).
-        patch: Dict[str, Any] = {
+        # Every field of a PATCH is optional. `path` is left out: the page was
+        # found by that path, and a page is moved with PUT .../pages/{id}/path.
+        body: Dict[str, Any] = {
+            'title': title,
             'content': content,
             'description': description or f"Migrated from MediaWiki: {title}",
-            'title': title,
+            'editor': editor,
             'publishState': 'published' if is_published else 'draft',
-            'tags': tags or [],
             'reasonForChange': 'MediaWiki migration',
         }
-        data = self.graphql(
-            """
-            mutation UpdatePage($id: UUID!, $patch: PageUpdateInput!) {
-              updatePage(id: $id, patch: $patch) {
-                operation { succeeded slug message }
-                page { id path title }
-              }
-            }
-            """,
-            {'id': str(page_id), 'patch': patch},
-            operation_name='UpdatePage',
+        if tags:
+            body['tags'] = list(tags)
+
+        payload = self.rest(
+            'PATCH', self._site_path(f'/pages/{page_id}'), json_body=body
         )
-        return self._to_result(data.get('updatePage') or {})
+        result = self._to_result(payload)
+        if result.page_id is None:
+            result.page_id = str(page_id)
+        return result
 
     @staticmethod
-    def _to_result(payload: Dict[str, Any]) -> OperationResult:
-        operation = payload.get('operation') or {}
+    def _to_result(payload: Any) -> OperationResult:
+        """Normalise ``{ok, message, page}`` into an :class:`OperationResult`."""
+        if not isinstance(payload, dict):
+            return OperationResult(succeeded=False, message=f"Unexpected response: {payload!r}")
+
         page = payload.get('page') or {}
         return OperationResult(
-            succeeded=bool(operation.get('succeeded')),
-            message=operation.get('message') or '',
-            # Wiki.js 3's Operation type exposes no numeric errorCode.
-            error_code=None,
-            slug=operation.get('slug') or '',
+            succeeded=bool(payload.get('ok')),
+            message=payload.get('message') or '',
+            error_code=payload.get('statusCode') or payload.get('error'),
+            slug=str(payload.get('error') or ''),
             page_id=str(page['id']) if page.get('id') is not None else None,
             path=page.get('path'),
             raw=payload,
@@ -808,10 +943,17 @@ class WikiJsClientV3(BaseWikiJsClient):
     # ---------------------------------------------------------------- assets
 
     def upload_asset(self, file_path: str, folder: Optional[str] = None) -> OperationResult:
-        """Upload one asset with the GraphQL multipart request specification.
+        """Upload one asset.
 
-        Wiki.js 3 creates the target folder on the fly when ``folderPath`` is
-        given together with ``locale`` and ``siteId``.
+        The body is the file itself - raw bytes with the file's own
+        ``Content-Type``, not a multipart form - and the target folder is given
+        as ``folderPath``, which Wiki.js creates if it does not exist.
+
+        Wiki.js sanitises the name it stores and, depending on the site's
+        upload-conflict setting, may rename the file (``name-1.ext``) or
+        overwrite an existing one. The returned :class:`OperationResult` carries
+        the path built from the name the server reports, never from the one that
+        was sent, so that page content links to the file that actually exists.
         """
         self.ensure_authenticated()
 
@@ -819,50 +961,27 @@ class WikiJsClientV3(BaseWikiJsClient):
         if not path_obj.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
 
-        query = """
-            mutation UploadAssets(
-              $folderPath: String, $locale: String, $siteId: UUID, $files: [Upload!]!
-            ) {
-              uploadAssets(folderPath: $folderPath, locale: $locale, siteId: $siteId, files: $files) {
-                operation { succeeded slug message }
-              }
-            }
-        """
-        variables: Dict[str, Any] = {
-            'folderPath': (folder or '').strip('/') or None,
-            'locale': self.locale,
-            'siteId': self._require_site(),
-            'files': [None],
-        }
+        params = {'fileName': path_obj.name, 'locale': self.locale}
+        folder_path = (folder or '').strip('/')
+        if folder_path:
+            params['folderPath'] = folder_path
 
-        from requests_toolbelt.multipart.encoder import MultipartEncoder
+        url = f"{self.api_url}{self._site_path('/assets')}"
 
-        with open(path_obj, 'rb') as fh:
-            encoder = MultipartEncoder(
-                fields={
-                    'operations': json.dumps({'query': query, 'variables': variables}),
-                    'map': json.dumps({'0': ['variables.files.0']}),
-                    '0': (path_obj.name, fh, self._guess_mime(path_obj)),
-                }
-            )
-            try:
+        try:
+            with open(path_obj, 'rb') as fh:
                 response = self.session.post(
-                    self.graphql_url,
-                    data=encoder,
-                    headers={
-                        'Content-Type': encoder.content_type,
-                        'x-apollo-operation-name': 'UploadAssets',
-                    },
+                    url,
+                    params=params,
+                    data=fh,
+                    headers={'Content-Type': self._guess_mime(path_obj)},
                     timeout=max(self.timeout, 120),
                 )
-            except requests.exceptions.RequestException as exc:
-                raise WikiJsError(f"Upload of '{path_obj.name}' failed: {exc}") from exc
+        except requests.exceptions.RequestException as exc:
+            raise WikiJsError(f"Upload of '{path_obj.name}' failed: {exc}") from exc
 
         if response.status_code in (401, 403):
-            raise WikiJsAuthError(
-                f"Wiki.js refused the upload of '{path_obj.name}' (HTTP {response.status_code}). "
-                "The API key's group needs the write:assets permission."
-            )
+            raise WikiJsAuthError(self._auth_hint(response))
 
         try:
             body = response.json()
@@ -873,26 +992,35 @@ class WikiJsClientV3(BaseWikiJsClient):
                 error_code=response.status_code,
             )
 
-        if body.get('errors'):
-            messages = '; '.join(str(e.get('message', e)) for e in body['errors'])
-            return OperationResult(succeeded=False, message=messages)
+        if not body.get('ok'):
+            return OperationResult(
+                succeeded=False,
+                message=body.get('message') or f"HTTP {response.status_code}",
+                error_code=body.get('statusCode') or response.status_code,
+                slug=str(body.get('error') or ''),
+                raw=body,
+            )
 
-        operation = (((body.get('data') or {}).get('uploadAssets')) or {}).get('operation') or {}
+        asset = body.get('asset') or {}
+        stored_name = asset.get('fileName') or path_obj.name
+        stored_folder = asset.get('folderPath')
+        if stored_folder is None:
+            stored_folder = folder_path
+
         return OperationResult(
-            succeeded=bool(operation.get('succeeded')),
-            message=operation.get('message') or '',
-            slug=operation.get('slug') or '',
-            path=self.asset_url(path_obj.name, folder),
+            succeeded=True,
+            message=body.get('message') or '',
+            page_id=str(asset['id']) if asset.get('id') is not None else None,
+            path=self.asset_url(stored_name, stored_folder),
             raw=body,
         )
 
     def asset_url(self, filename: str, folder: Optional[str] = None) -> str:
-        """Wiki.js 3 serves assets below the locale segment."""
-        name = filename.lower().replace(' ', '_')
-        parts = [self.locale]
+        """Public URL of an asset: Wiki.js 3 serves files below ``/_files``."""
+        parts = [V3_FILES_PATH.strip('/')]
         if folder:
             parts.append(folder.strip('/'))
-        parts.append(name)
+        parts.append(filename)
         return '/' + '/'.join(p for p in parts if p)
 
 
@@ -902,51 +1030,56 @@ def detect_api_version(
     verify_ssl: bool = True,
     timeout: int = 30,
 ) -> Tuple[int, str]:
-    """Probe a Wiki.js server for its API version and GraphQL endpoint.
+    """Probe a Wiki.js server for its API version and the path that serves it.
 
-    Wiki.js 3 exposes a root-level ``sites`` query on ``/_graphql``, while
-    Wiki.js 2 nests everything under ``pages``/``system`` on ``/graphql``. Both
-    paths are tried for both shapes, because early Wiki.js 3 builds still used
-    ``/graphql``.
+    The two majors are told apart by the kind of API they expose, not by a
+    version string: Wiki.js 3 answers ``GET /_api/sites`` from its Fastify REST
+    API, while Wiki.js 2 has no REST API and answers a nested ``pages { list }``
+    query on ``/graphql``. Wiki.js 3 is probed first, because a 2.x server
+    answers its 404 for ``/_api/sites`` quickly and unambiguously.
 
     Returns:
-        Tuple of (api version, GraphQL path).
+        Tuple of (api version, API path) - ``/_api`` for v3, ``/graphql`` for v2.
 
     Raises:
-        WikiJsAuthError: if the API key is rejected
+        WikiJsAuthError: if the key is rejected by an endpoint that exists
         WikiJsError: if no endpoint answers either API shape
     """
     logger = setup_logger(__name__)
-
-    attempts = [
-        (3, V3_GRAPHQL_PATH, 'query Probe3 { sites { id hostname } }', 'Probe3'),
-        (2, V2_GRAPHQL_PATH, 'query Probe2 { pages { list(limit: 1) { id } } }', 'Probe2'),
-        (3, V2_GRAPHQL_PATH, 'query Probe3 { sites { id hostname } }', 'Probe3'),
-        (2, V3_GRAPHQL_PATH, 'query Probe2 { pages { list(limit: 1) { id } } }', 'Probe2'),
-    ]
-
     failures = []
 
-    for version, path, query, operation in attempts:
-        probe = BaseWikiJsClient(
+    probe3 = BaseWikiJsClient(url, api_key, verify_ssl=verify_ssl, timeout=timeout)
+    try:
+        sites = probe3.rest('GET', '/sites')
+        if isinstance(sites, list):
+            logger.info(f"Detected the Wiki.js 3 REST API at {V3_API_PATH}")
+            return 3, V3_API_PATH
+        failures.append(f"v3 at {V3_API_PATH}: unexpected response {str(sites)[:120]}")
+    except WikiJsAuthError:
+        # The endpoint exists and answered; the credential is the problem.
+        raise
+    except WikiJsError as exc:
+        failures.append(f"v3 at {V3_API_PATH}: {exc}")
+        logger.debug(f"Wiki.js 3 REST probe failed: {exc}")
+
+    for path in (V2_GRAPHQL_PATH, V3_GRAPHQL_PATH):
+        probe2 = BaseWikiJsClient(
             url, api_key, verify_ssl=verify_ssl, timeout=timeout, graphql_path=path
         )
         try:
-            probe.graphql(query, operation_name=operation)
-            logger.info(f"Detected Wiki.js {version}.x GraphQL API at {path}")
-            return version, path
+            probe2.graphql('query Probe2 { pages { list(limit: 1) { id } } }', operation_name='Probe2')
+            logger.info(f"Detected the Wiki.js 2 GraphQL API at {path}")
+            return 2, path
         except WikiJsAuthError:
-            # The endpoint exists and answered; the key is the problem.
             raise
         except WikiJsError as exc:
-            failures.append(f"v{version} at {path}: {exc}")
-            logger.debug(f"Probe failed for v{version} at {path}: {exc}")
+            failures.append(f"v2 at {path}: {exc}")
+            logger.debug(f"Wiki.js 2 GraphQL probe failed at {path}: {exc}")
 
     raise WikiJsError(
         f"Could not determine the Wiki.js API version of {url}.\n  "
         + "\n  ".join(failures)
-        + "\nSet WIKIJS_API_VERSION (2 or 3) and WIKIJS_GRAPHQL_PATH explicitly if "
-          "the API lives somewhere else."
+        + "\nSet WIKIJS_API_VERSION (2 or 3) explicitly if the API lives somewhere else."
     )
 
 
@@ -960,29 +1093,29 @@ def create_wikijs_client(
     site_id: Optional[str] = None,
     site_hostname: Optional[str] = None,
     graphql_path: Optional[str] = None,
+    api_path: Optional[str] = None,
 ) -> BaseWikiJsClient:
     """Build the right client for a Wiki.js server.
 
     Args:
         url: Wiki.js base URL
-        api_key: Wiki.js API key
+        api_key: Wiki.js API key (v2) or personal access token (v3)
         api_version: "auto" (probe the server), "2" or "3"
         verify_ssl: Verify TLS certificates
         timeout: Per-request timeout in seconds
         locale: Default page locale
         site_id: Wiki.js 3.x site UUID (optional)
         site_hostname: Wiki.js 3.x site hostname, used when no UUID is given
-        graphql_path: Override the GraphQL endpoint path
+        graphql_path: Override the Wiki.js 2 GraphQL endpoint path
+        api_path: Override the Wiki.js 3 REST API base path
 
     Returns:
         A connected :class:`WikiJsClientV2` or :class:`WikiJsClientV3`.
     """
     version = str(api_version or 'auto').strip().lower()
-    resolved_path = graphql_path
 
     if version in ('auto', ''):
-        resolved, detected_path = detect_api_version(url, api_key, verify_ssl=verify_ssl)
-        resolved_path = graphql_path or detected_path
+        resolved, _ = detect_api_version(url, api_key, verify_ssl=verify_ssl)
     elif version in ('2', '2.x', 'v2'):
         resolved = 2
     elif version in ('3', '3.x', 'v3'):
@@ -999,7 +1132,8 @@ def create_wikijs_client(
         locale=locale,
         site_id=site_id,
         site_hostname=site_hostname,
-        graphql_path=resolved_path,
+        graphql_path=graphql_path,
+        api_path=api_path,
     )
 
     if resolved == 2 and (site_id or site_hostname):

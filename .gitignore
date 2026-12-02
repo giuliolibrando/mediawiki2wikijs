@@ -32,6 +32,7 @@ ENV/
 
 # Export output
 export_output/
+export_output*/
 
 # Checkpoint files (one per operation since 0.10.0)
 .checkpoint

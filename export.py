@@ -277,11 +277,23 @@ def export_page(
             if failures:
                 logger.warning(f"{page_title}: {failures} file(s) could not be exported")
 
+        # Claim a file and a path no other page uses: two MediaWiki titles can
+        # reduce to the same ones, and whoever wrote second would win.
+        preferred_file = storage.relative(storage.page_path(page, page.namespace))
+        relative_file, page.path = manifest.reserve_page_slot(
+            page.title, page.namespace, preferred_file, page.path,
+        )
+        if relative_file != preferred_file:
+            logger.warning(
+                f"'{page_title}' reduces to the same name as another page; "
+                f"exporting it as {relative_file} -> /{page.path}"
+            )
+
         if dry_run:
             logger.info(f"[DRY-RUN] Would export '{page_title}' to /{page.path}")
             return page
 
-        relative_file = storage.save_page_markdown(page, page.namespace)
+        storage.save_page_markdown(page, page.namespace, file_path=relative_file)
         page.source_file = relative_file
         logger.info(f"Exported '{page_title}' -> {relative_file}")
 
@@ -502,6 +514,10 @@ def main():
             'start_page': args.start_page,
             'last_export': datetime.now().isoformat(timespec='seconds'),
         }
+        # A record whose file is gone - a page renamed upstream, or one moved
+        # off a name it used to clash on - would be imported as a missing file.
+        for stale in manifest.prune_missing_pages():
+            logger.info(f"Dropped '{stale.title}' from the manifest: {stale.file} is gone")
         manifest.save()
 
     if interrupted:

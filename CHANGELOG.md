@@ -12,6 +12,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI/CD pipeline setup
 - Docker container support
 
+## [0.11.0] - 2026-12-02
+
+### Changed
+
+#### Wiki.js 3 speaks REST, not GraphQL
+Wiki.js 3.7 dropped GraphQL: its backend is Fastify and every operation is an
+HTTP route below `/_api`, described by the OpenAPI document the server serves at
+`/_api/json`. The 0.10.0 `WikiJsClientV3` targeted the GraphQL API of the
+unreleased "vega" branch and could not work against a released 3.x server.
+
+- `WikiJsClientV3` rewritten against the REST API:
+  `GET /_api/sites`, `GET,POST /_api/sites/{siteId}/pages`,
+  `PATCH /_api/sites/{siteId}/pages/{pageId}` and
+  `POST /_api/sites/{siteId}/assets`
+- Asset uploads send the **raw file as the request body** with its own
+  `Content-Type`, not a multipart form, and the folder is created on demand
+  from `folderPath`
+- Page content links to the file name the **server reports**, never the one
+  sent: Wiki.js sanitises the name, and an upload conflict may rename the file
+  to `name-1.ext` or overwrite an existing one
+- Wiki.js 3 serves assets below `/_files/<folder>/<file>`
+- `detect_api_version()` now probes `GET /_api/sites` for v3 and GraphQL for
+  v2, and reports what each endpoint answered when neither matches
+- `WIKIJS_API_PATH` / `--api-path` override a proxied Wiki.js 3 API mount;
+  `WIKIJS_GRAPHQL_PATH` is now Wiki.js 2 only
+- Wiki.js 2 support is unchanged and still GraphQL
+
+#### Wiki.js 3 writes need a personal access token
+Wiki.js 3 records an author on every page and asset it saves, and an API key
+acts for a group, which has none. Reads work with an API key; writes are
+refused with HTTP 401. The client now recognises that answer and says what to
+do about it - enable personal access tokens in *Administration →
+Authentication*, create one under *Account → Personal Access Tokens* with the
+`pages:write` and `assets:write` scopes - instead of reporting it as a
+permission problem.
+
+### Fixed
+
+- **A page could be lost on export.** MediaWiki capitalises only the first
+  letter of a title, so "Problematiche Spot" and "Problematiche spot" are two
+  pages there, while both reduced to one file name - one overwriting the other
+  on a case-insensitive filesystem - and to one Wiki.js path, where the second
+  import would overwrite the first. `ExportManifest.reserve_page_slot()` now
+  hands the first claimant the plain name and each later one a numeric suffix,
+  keeping the file name and the path in step, recording the assignment so that
+  re-exporting is stable, and repairing a manifest written before the fix.
+- **Stale manifest records were imported as missing files.** The import walks
+  the manifest rather than the directory, so a record left behind by a renamed
+  or re-slotted page failed on a file that was no longer there.
+  `ExportManifest.prune_missing_pages()` drops them at the end of an export,
+  checking the directory listing so that a case-insensitive filesystem cannot
+  hide a record pointing at another page's file.
+- A page with no tags no longer sends an empty `tags` field, which would
+  require the `write:tags` permission for nothing.
+
+### Documentation
+
+- README: the Wiki.js 2 vs 3 table now compares GraphQL with REST, with a
+  section on personal access tokens and troubleshooting for the 401 it causes
+- Corrected the claim that a multi-site Wiki.js 3 serves its API only on the
+  main instance, and that a reverse proxy not forwarding POST was a likely
+  cause of a failed probe: the REST API answers on every hostname of the
+  server, and the destination is decided by the site id in the request
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

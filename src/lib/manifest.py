@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 MANIFEST_VERSION = "2.0"
 MANIFEST_FILENAME = "export_manifest.json"
@@ -90,6 +90,10 @@ class ExportManifest:
         self.source: Dict[str, Any] = {}
         self.pages: Dict[str, PageRecord] = {}
         self.images: Dict[str, ImageRecord] = {}
+        # Slots handed out by reserve_page_slot(), so that two titles reducing
+        # to one file name or one Wiki.js path cannot overwrite each other.
+        self._claimed_files: Dict[str, str] = {}
+        self._claimed_paths: Dict[str, str] = {}
 
     # ------------------------------------------------------------------ load
 
@@ -105,6 +109,8 @@ class ExportManifest:
                 # index, not the source of truth for the content itself.
                 manifest.pages = {}
                 manifest.images = {}
+                manifest._claimed_files = {}
+                manifest._claimed_paths = {}
         return manifest
 
     def _load(self):
@@ -151,6 +157,72 @@ class ExportManifest:
 
     # --------------------------------------------------------------- mutators
 
+    def reserve_page_slot(
+        self,
+        title: str,
+        namespace: str,
+        relative_file: str,
+        wikijs_path: str,
+    ) -> Tuple[str, str]:
+        """Claim a file name and a Wiki.js path for one page, free of clashes.
+
+        Two MediaWiki titles can reduce to one file name and one Wiki.js path:
+        MediaWiki only capitalises the first letter of a title, so
+        "Problematiche Spot" and "Problematiche spot" are different pages
+        there, while both want ``Problematiche Spot.md`` on a case-insensitive
+        filesystem and ``/problematiche-spot`` in Wiki.js. Left alone, the
+        second export overwrites the first page's file and the second import
+        overwrites its page: the export silently loses a page.
+
+        This hands the first claimant the plain name and every later one a
+        numeric suffix, keeping the file name and the path in step so that a
+        page's file still predicts where it lands. A page that already has a
+        record keeps the slot it was given, so that re-exporting is stable.
+
+        Args:
+            title: MediaWiki page title
+            namespace: MediaWiki namespace
+            relative_file: Preferred file, relative to the export directory
+            wikijs_path: Preferred Wiki.js path
+
+        Returns:
+            Tuple of (file, Wiki.js path), both free for this page to use.
+        """
+        owner = f"{namespace}\x00{title}"
+
+        existing = self.page_by_title(title, namespace)
+        if existing and existing.file and existing.wikijs_path:
+            held_file = existing.file.casefold()
+            held_path = existing.wikijs_path.strip('/').lower()
+            # Only reuse the slot if nobody else holds it. A manifest written
+            # before slots were deduplicated can record the same one twice, and
+            # reusing it on sight would reproduce the clash it is meant to end.
+            if self._claimed_files.get(held_file, owner) == owner and \
+                    self._claimed_paths.get(held_path, owner) == owner:
+                self._claimed_files[held_file] = owner
+                self._claimed_paths[held_path] = owner
+                return existing.file, existing.wikijs_path
+
+        stem, dot, suffix = relative_file.rpartition('.')
+        if not dot:
+            stem, suffix = relative_file, ''
+        base_path = wikijs_path.strip('/')
+
+        candidate_file, candidate_path = relative_file, base_path
+        attempt = 1
+        while True:
+            file_owner = self._claimed_files.get(candidate_file.casefold())
+            path_owner = self._claimed_paths.get(candidate_path.lower())
+            if file_owner in (None, owner) and path_owner in (None, owner):
+                break
+            attempt += 1
+            candidate_file = f"{stem}-{attempt}.{suffix}" if suffix else f"{stem}-{attempt}"
+            candidate_path = f"{base_path}-{attempt}"
+
+        self._claimed_files[candidate_file.casefold()] = owner
+        self._claimed_paths[candidate_path.lower()] = owner
+        return candidate_file, candidate_path
+
     def put_page(self, record: PageRecord) -> PageRecord:
         """Insert or replace a page record, preserving import bookkeeping."""
         existing = self.pages.get(record.key())
@@ -171,6 +243,39 @@ class ExportManifest:
             record.pages = merged
         self.images[record.original_filename] = record
         return record
+
+    def prune_missing_pages(self) -> List[PageRecord]:
+        """Drop page records whose file is no longer in the export.
+
+        A record outlives its file when a page is renamed in MediaWiki, or when
+        a re-export moves one that used to clash onto a new name. The import
+        walks the manifest, not the directory, so a dead record would be read
+        as a page to import and fail on the missing file.
+
+        Returns:
+            The records that were removed.
+        """
+        removed = [
+            record for record in self.pages.values()
+            if not self._file_exists_exactly(record.file)
+        ]
+        for record in removed:
+            del self.pages[record.key()]
+        return removed
+
+    def _file_exists_exactly(self, relative_file: str) -> bool:
+        """Whether this exact file is in the export, matching case.
+
+        ``Path.exists()`` is not enough: on a case-insensitive filesystem
+        (macOS, Windows) it says yes for ``Problematiche spot.md`` when what is
+        really there is ``Problematiche Spot.md`` - a different page. Checking
+        the directory listing instead is what makes a stale record visible.
+        """
+        path = self.base_dir / relative_file
+        try:
+            return path.name in {entry.name for entry in path.parent.iterdir()}
+        except OSError:
+            return False
 
     def page_by_file(self, relative_file: str) -> Optional[PageRecord]:
         return self.pages.get(str(relative_file))

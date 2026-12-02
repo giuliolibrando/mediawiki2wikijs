@@ -61,9 +61,10 @@ class Config:
         self.wikijs_api_version = self._get_optional('WIKIJS_API_VERSION', 'auto').strip().lower()
         # Wiki.js 3 only: the target site UUID (resolved from the hostname if empty).
         self.wikijs_site_id = self._get_optional('WIKIJS_SITE_ID', '').strip() or None
-        # Endpoint path; empty means "the default of the detected API version"
-        # (/graphql for Wiki.js 2, /_graphql for Wiki.js 3).
+        # Wiki.js 2 GraphQL endpoint path; empty means the default, /graphql.
         self.wikijs_graphql_path = self._get_optional('WIKIJS_GRAPHQL_PATH', '').strip() or None
+        # Wiki.js 3 serves REST below /_api; only an unusual mount needs this.
+        self.wikijs_api_path = self._get_optional('WIKIJS_API_PATH', '').strip() or None
         self.wikijs_locale = self._get_optional('WIKIJS_LOCALE', 'en').strip() or 'en'
         # Optional path prefix for every imported page, e.g. "mediawiki".
         self.wikijs_path_prefix = self._get_optional('WIKIJS_PATH_PREFIX', '').strip('/')
@@ -172,6 +173,7 @@ class Config:
             'wikijs_api_version': self.wikijs_api_version,
             'wikijs_site_id': self.wikijs_site_id,
             'wikijs_graphql_path': self.wikijs_graphql_path,
+            'wikijs_api_path': self.wikijs_api_path,
             'wikijs_locale': self.wikijs_locale,
             'wikijs_path_prefix': self.wikijs_path_prefix,
             'wikijs_asset_folder': self.wikijs_asset_folder,

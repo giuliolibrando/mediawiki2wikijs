@@ -112,8 +112,11 @@ Examples:
     )
     parser.add_argument(
         '--graphql-path', type=str,
-        help='GraphQL endpoint path (default: /graphql on Wiki.js 2, '
-             '/_graphql on Wiki.js 3)'
+        help='Wiki.js 2 GraphQL endpoint path (default: /graphql)'
+    )
+    parser.add_argument(
+        '--api-path', type=str,
+        help='Wiki.js 3 REST API base path (default: /_api)'
     )
     parser.add_argument(
         '--locale', type=str,
@@ -470,6 +473,8 @@ def main():
         config.wikijs_site_id = args.site_id
     if args.graphql_path:
         config.wikijs_graphql_path = args.graphql_path
+    if args.api_path:
+        config.wikijs_api_path = args.api_path
     if args.locale:
         config.wikijs_locale = args.locale
     if args.path_prefix is not None:
@@ -590,6 +595,7 @@ def main():
             site_id=config.wikijs_site_id,
             site_hostname=args.site_hostname,
             graphql_path=config.wikijs_graphql_path,
+            api_path=config.wikijs_api_path,
         )
     except WikiJsAuthError as exc:
         logger.error(str(exc))
@@ -598,7 +604,8 @@ def main():
         logger.error(f"Cannot connect to Wiki.js: {exc}")
         sys.exit(1)
 
-    logger.info(f"Wiki.js API: v{client.api_version} at {client.graphql_path}")
+    endpoint = client.api_path if client.api_version >= 3 else client.graphql_path
+    logger.info(f"Wiki.js API: v{client.api_version} at {endpoint}")
 
     if args.list_sites:
         try:

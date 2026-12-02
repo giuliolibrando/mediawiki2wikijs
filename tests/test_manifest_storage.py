@@ -168,3 +168,92 @@ def test_a_corrupt_checkpoint_is_ignored(export_dir):
     (export_dir / '.checkpoint-export').write_text('{broken', encoding='utf-8')
 
     assert storage.load_checkpoint('export') is None
+
+
+# ------------------------------------------------- clashing titles and pruning
+
+def _record(title, file, path, **kw):
+    return PageRecord(
+        title=title, namespace='Main', source_id='1', source_url='',
+        revision_id='1', file=file, wikijs_path=path,
+        content_format='markdown', **kw
+    )
+
+
+def test_two_titles_reducing_to_one_name_get_separate_slots(tmp_path):
+    # MediaWiki capitalises only the first letter, so these are two pages
+    # there, while both want one file and one Wiki.js path.
+    manifest = ExportManifest.load_or_new(tmp_path)
+
+    first = manifest.reserve_page_slot(
+        'Problematiche Spot', 'Main', 'Main/Problematiche Spot.md', 'problematiche-spot',
+    )
+    second = manifest.reserve_page_slot(
+        'Problematiche spot', 'Main', 'Main/Problematiche spot.md', 'problematiche-spot',
+    )
+
+    assert first == ('Main/Problematiche Spot.md', 'problematiche-spot')
+    assert second == ('Main/Problematiche spot-2.md', 'problematiche-spot-2')
+    # The file and the path stay in step, so a file still predicts the page.
+    assert second[0].casefold() != first[0].casefold()
+    assert second[1] != first[1]
+
+
+def test_reserved_slots_survive_a_re_export(tmp_path):
+    manifest = ExportManifest.load_or_new(tmp_path)
+    for title in ('Alpha', 'alpha'):
+        file, path = manifest.reserve_page_slot(title, 'Main', 'Main/Alpha.md', 'alpha')
+        manifest.put_page(_record(title, file, path))
+    manifest.save()
+
+    reloaded = ExportManifest.load_or_new(tmp_path)
+    # Reversing the order must not reshuffle which page owns which slot.
+    assert reloaded.reserve_page_slot('alpha', 'Main', 'Main/Alpha.md', 'alpha') == (
+        'Main/Alpha-2.md', 'alpha-2'
+    )
+    assert reloaded.reserve_page_slot('Alpha', 'Main', 'Main/Alpha.md', 'alpha') == (
+        'Main/Alpha.md', 'alpha'
+    )
+
+
+def test_a_manifest_written_before_dedup_is_repaired(tmp_path):
+    # Both records hold the same slot, as a pre-0.11 export left them.
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_page(_record('Alpha', 'Main/Alpha.md', 'alpha'))
+    manifest.put_page(_record('alpha', 'Main/alpha.md', 'alpha'))
+    manifest.save()
+
+    reloaded = ExportManifest.load_or_new(tmp_path)
+    first = reloaded.reserve_page_slot('Alpha', 'Main', 'Main/Alpha.md', 'alpha')
+    second = reloaded.reserve_page_slot('alpha', 'Main', 'Main/alpha.md', 'alpha')
+
+    assert first[1] != second[1]
+
+
+def test_prune_drops_records_whose_file_is_gone(tmp_path):
+    (tmp_path / 'Main').mkdir()
+    (tmp_path / 'Main' / 'Kept.md').write_text('x', encoding='utf-8')
+
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_page(_record('Kept', 'Main/Kept.md', 'kept'))
+    manifest.put_page(_record('Gone', 'Main/Gone.md', 'gone'))
+
+    removed = manifest.prune_missing_pages()
+
+    assert [r.title for r in removed] == ['Gone']
+    assert set(manifest.pages) == {'Main/Kept.md'}
+
+
+def test_prune_is_case_exact_on_a_case_insensitive_filesystem(tmp_path):
+    # Path.exists() answers yes for "kept.md" when "Kept.md" is what is there,
+    # which would keep a record pointing at another page's file.
+    (tmp_path / 'Main').mkdir()
+    (tmp_path / 'Main' / 'Kept.md').write_text('x', encoding='utf-8')
+
+    manifest = ExportManifest.load_or_new(tmp_path)
+    manifest.put_page(_record('Kept', 'Main/Kept.md', 'kept'))
+    manifest.put_page(_record('kept', 'Main/kept.md', 'kept-2'))
+
+    removed = manifest.prune_missing_pages()
+
+    assert [r.title for r in removed] == ['kept']

@@ -1,6 +1,6 @@
 [project]
 name = "mediawiki2wikijs"
-version = "0.10.0"
+version = "0.11.0"
 description = "Migrate a MediaWiki site to Wiki.js (2.x or 3.x), with resumable export and import"
 readme = "README.md"
 requires-python = ">=3.11"

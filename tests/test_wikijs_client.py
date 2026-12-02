@@ -1,7 +1,9 @@
-"""Tests for the Wiki.js 2.x and 3.x GraphQL clients.
+"""Tests for the Wiki.js 2.x and 3.x API clients.
 
-The HTTP layer is mocked, so these verify the queries that are sent and the
-responses that are parsed without needing a Wiki.js server.
+The two majors expose different kinds of API - GraphQL on ``/graphql`` for
+Wiki.js 2, REST below ``/_api`` for Wiki.js 3 - so these check two different
+wire formats behind one interface. The HTTP layer is mocked, so they verify the
+requests that are sent and the responses that are parsed without a server.
 """
 
 import json
@@ -11,6 +13,7 @@ import responses
 
 from src.lib.wikijs_client import (
     V2_GRAPHQL_PATH,
+    V3_API_PATH,
     V3_GRAPHQL_PATH,
     OperationResult,
     WikiJsAuthError,
@@ -23,9 +26,25 @@ from src.lib.wikijs_client import (
 
 BASE = 'https://wiki.example.com'
 V2_URL = BASE + V2_GRAPHQL_PATH
-V3_URL = BASE + V3_GRAPHQL_PATH
+V3_GQL_URL = BASE + V3_GRAPHQL_PATH
 
 SITE_ID = '11111111-2222-3333-4444-555555555555'
+API = f"{BASE}{V3_API_PATH}"
+SITES_URL = f"{API}/sites"
+PAGES_URL = f"{API}/sites/{SITE_ID}/pages"
+ASSETS_URL = f"{API}/sites/{SITE_ID}/assets"
+
+# What Wiki.js 3 answers a write made with an API key instead of a token.
+NEEDS_TOKEN = {
+    'ok': False,
+    'error': 'UnauthorizedError',
+    'statusCode': 401,
+    'message': (
+        'Saving a page requires a logged in user. API keys act for groups rather '
+        'than for a user, so they cannot be used for this - use a personal access '
+        'token instead.'
+    ),
+}
 
 
 def last_request_body():
@@ -33,52 +52,58 @@ def last_request_body():
     return json.loads(responses.calls[-1].request.body)
 
 
+def site(**overrides):
+    """One entry of ``GET /_api/sites``."""
+    return {
+        'id': SITE_ID, 'hostname': 'wiki.example.com',
+        'title': 'Main', 'isEnabled': True, **overrides,
+    }
+
+
 # ----------------------------------------------------------------- detection
 
 @responses.activate
-def test_detect_prefers_v3_on_its_own_endpoint():
-    responses.post(V3_URL, json={'data': {'sites': [{'id': SITE_ID, 'hostname': 'x'}]}})
+def test_detect_prefers_the_v3_rest_api():
+    responses.get(SITES_URL, json=[site()])
 
-    assert detect_api_version(BASE, 'key') == (3, V3_GRAPHQL_PATH)
+    assert detect_api_version(BASE, 'key') == (3, V3_API_PATH)
 
 
 @responses.activate
-def test_detect_falls_back_to_v2():
-    responses.post(V3_URL, json={'statusCode': 404}, status=404)
+def test_detect_falls_back_to_v2_graphql_when_there_is_no_rest_api():
+    # A Wiki.js 2 server has no /_api at all; Fastify's 404 shape is absent.
+    responses.get(SITES_URL, json={'statusCode': 404, 'error': 'Not Found'}, status=404)
     responses.post(V2_URL, json={'data': {'pages': {'list': []}}})
 
     assert detect_api_version(BASE, 'key') == (2, V2_GRAPHQL_PATH)
 
 
 @responses.activate
-def test_detect_finds_v3_served_on_the_legacy_path():
-    responses.post(V3_URL, json={'statusCode': 404}, status=404)
-    responses.post(
-        V2_URL,
-        json={'errors': [{'message': 'Cannot query field "pages"'}]},
-    )
-    # The third attempt is v3 on /graphql.
-    responses.post(V2_URL, json={'data': {'sites': [{'id': SITE_ID, 'hostname': 'x'}]}})
+def test_detect_finds_a_prerelease_v3_graphql_server_as_v2_shape_fails():
+    responses.get(SITES_URL, json={'statusCode': 404, 'error': 'Not Found'}, status=404)
+    responses.post(V2_URL, json={'errors': [{'message': 'Cannot query field "pages"'}]})
+    responses.post(V3_GQL_URL, json={'data': {'pages': {'list': []}}})
 
-    assert detect_api_version(BASE, 'key') == (3, V2_GRAPHQL_PATH)
+    assert detect_api_version(BASE, 'key') == (2, V3_GRAPHQL_PATH)
 
 
 @responses.activate
-def test_detect_reports_a_404_on_every_endpoint():
-    responses.post(V3_URL, json={'statusCode': 404}, status=404)
+def test_detect_reports_every_endpoint_it_tried():
+    responses.get(SITES_URL, json={'statusCode': 404, 'error': 'Not Found'}, status=404)
     responses.post(V2_URL, json={'statusCode': 404}, status=404)
+    responses.post(V3_GQL_URL, json={'statusCode': 404}, status=404)
 
     with pytest.raises(WikiJsError) as excinfo:
         detect_api_version(BASE, 'key')
 
     message = str(excinfo.value)
-    assert 'No GraphQL endpoint' in message
-    assert 'forwards POST requests' in message
+    assert V3_API_PATH in message
+    assert V2_GRAPHQL_PATH in message
 
 
 @responses.activate
-def test_a_rejected_api_key_is_not_mistaken_for_a_wrong_version():
-    responses.post(V3_URL, json={'message': 'Unauthorized'}, status=401)
+def test_a_rejected_credential_is_not_mistaken_for_a_wrong_version():
+    responses.get(SITES_URL, json={'message': 'Unauthorized'}, status=401)
 
     with pytest.raises(WikiJsAuthError):
         detect_api_version(BASE, 'key')
@@ -192,36 +217,34 @@ def test_v2_upload_creates_a_missing_folder():
 
 @responses.activate
 def test_v3_connect_resolves_the_site_from_the_hostname():
-    responses.post(V3_URL, json={'data': {'sites': [
-        {'id': 'other', 'hostname': 'other.example.com', 'title': 'Other', 'isEnabled': True},
-        {'id': SITE_ID, 'hostname': 'wiki.example.com', 'title': 'Main', 'isEnabled': True},
-    ]}})
+    responses.get(SITES_URL, json=[
+        site(id='other', hostname='wifi.example.com', title='WiFi'),
+        site(),
+    ])
 
     client = WikiJsClientV3(BASE, 'key')
-    info = client.connect()
+    client.connect()
 
-    assert info['site_id'] == SITE_ID
     assert client.site_id == SITE_ID
+    assert client.site_title == 'Main'
 
 
 @responses.activate
 def test_v3_connect_honours_an_explicit_site_hostname():
-    responses.post(V3_URL, json={'data': {'sites': [
-        {'id': 'basi', 'hostname': 'basidati.example.com', 'title': 'Basi', 'isEnabled': True},
-        {'id': 'wifi', 'hostname': 'wifi.example.com', 'title': 'WiFi', 'isEnabled': True},
-    ]}})
+    responses.get(SITES_URL, json=[
+        site(),
+        site(id='99999999-2222-3333-4444-555555555555', hostname='wifi.example.com'),
+    ])
 
     client = WikiJsClientV3(BASE, 'key', site_hostname='wifi.example.com')
     client.connect()
 
-    assert client.site_id == 'wifi'
+    assert client.site_id == '99999999-2222-3333-4444-555555555555'
 
 
 @responses.activate
 def test_v3_connect_rejects_an_unknown_site_hostname():
-    responses.post(V3_URL, json={'data': {'sites': [
-        {'id': 'basi', 'hostname': 'basidati.example.com', 'title': 'Basi', 'isEnabled': True},
-    ]}})
+    responses.get(SITES_URL, json=[site()])
 
     client = WikiJsClientV3(BASE, 'key', site_hostname='nope.example.com')
 
@@ -229,115 +252,225 @@ def test_v3_connect_rejects_an_unknown_site_hostname():
         client.connect()
 
     assert 'nope.example.com' in str(excinfo.value)
-    assert 'basidati.example.com' in str(excinfo.value)   # the alternatives are listed
+    assert 'wiki.example.com' in str(excinfo.value)   # lists what is available
 
 
 @responses.activate
-def test_v3_create_page_uses_root_mutation_site_id_and_publish_state():
-    responses.post(V3_URL, json={'data': {'createPage': {
-        'operation': {'succeeded': True, 'slug': 'ok', 'message': 'created'},
-        'page': {'id': 'page-uuid', 'path': 'foo', 'title': 'Foo'},
-    }}})
+def test_v3_connect_rejects_an_unknown_site_id():
+    responses.get(SITES_URL, json=[site()])
+
+    with pytest.raises(WikiJsError) as excinfo:
+        WikiJsClientV3(BASE, 'key', site_id='00000000-0000-0000-0000-000000000000').connect()
+
+    assert 'does not exist' in str(excinfo.value)
+
+
+@responses.activate
+def test_v3_create_page_posts_to_the_site_route():
+    responses.post(PAGES_URL, json={
+        'ok': True, 'message': 'Page created successfully',
+        'page': {'id': 'aaaaaaaa-0000-0000-0000-000000000000', 'path': 'foo', 'title': 'Foo'},
+    })
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
     result = client.create_page(
-        content='# Foo', description='d', path='foo', title='Foo', tags=['a'],
+        content='# Foo', description='d', path='/foo/', title='Foo', tags=['a'],
     )
 
+    assert responses.calls[-1].request.url.startswith(PAGES_URL)
     body = last_request_body()
-    assert 'createPage(' in body['query']
-    assert 'pages {' not in body['query']                # not the v2 shape
-    assert 'errorCode' not in body['query']              # v3 Operation has none
-    assert body['variables']['siteId'] == SITE_ID
-    assert body['variables']['publishState'] == 'published'
-    assert body['variables']['locale'] == 'it'
-    assert result.succeeded and result.page_id == 'page-uuid'
+    assert body['path'] == 'foo'                 # no surrounding slashes
+    assert body['editor'] == 'markdown'
+    assert body['locale'] == 'it'
+    assert body['publishState'] == 'published'
+    assert body['tags'] == ['a']
+    assert result.succeeded
+    assert result.page_id == 'aaaaaaaa-0000-0000-0000-000000000000'
+
+
+@responses.activate
+def test_v3_create_page_omits_tags_when_there_are_none():
+    # Sending tags at all requires the write:tags permission, so an empty list
+    # would make a tagless page fail for a token that only writes pages.
+    responses.post(PAGES_URL, json={'ok': True, 'page': {'id': 'x', 'path': 'foo'}})
+
+    WikiJsClientV3(BASE, 'key', site_id=SITE_ID).create_page(
+        content='c', description='d', path='foo', title='Foo', tags=[],
+    )
+
+    assert 'tags' not in last_request_body()
 
 
 @responses.activate
 def test_v3_draft_pages_use_the_draft_publish_state():
-    responses.post(V3_URL, json={'data': {'createPage': {
-        'operation': {'succeeded': True, 'slug': 'ok', 'message': ''}, 'page': None,
-    }}})
+    responses.post(PAGES_URL, json={'ok': True, 'page': {'id': 'x', 'path': 'foo'}})
 
     WikiJsClientV3(BASE, 'key', site_id=SITE_ID).create_page(
-        content='x', description='d', path='foo', title='Foo', is_published=False
+        content='c', description='d', path='foo', title='Foo', is_published=False,
     )
 
-    assert last_request_body()['variables']['publishState'] == 'draft'
+    assert last_request_body()['publishState'] == 'draft'
 
 
 @responses.activate
-def test_v3_update_page_sends_a_patch_object_with_a_uuid():
-    responses.post(V3_URL, json={'data': {'updatePage': {
-        'operation': {'succeeded': True, 'slug': 'ok', 'message': ''},
-        'page': {'id': 'page-uuid', 'path': 'foo', 'title': 'Foo'},
-    }}})
+def test_v3_update_page_patches_by_uuid_without_moving_it():
+    page_id = 'aaaaaaaa-0000-0000-0000-000000000000'
+    responses.patch(f"{PAGES_URL}/{page_id}", json={
+        'ok': True, 'page': {'id': page_id, 'path': 'foo', 'title': 'Foo'},
+    })
 
-    WikiJsClientV3(BASE, 'key', site_id=SITE_ID).update_page(
-        page_id='page-uuid', content='x', description='d', path='foo',
-        title='Foo', tags=['t'],
+    result = WikiJsClientV3(BASE, 'key', site_id=SITE_ID).update_page(
+        page_id=page_id, content='c', description='d', path='foo', title='Foo',
     )
 
+    assert responses.calls[-1].request.method == 'PATCH'
     body = last_request_body()
-    assert 'updatePage(' in body['query'] and 'patch:' in body['query']
-    assert body['variables']['id'] == 'page-uuid'
-    assert body['variables']['patch']['title'] == 'Foo'
-    assert body['variables']['patch']['tags'] == ['t']
-    # Wiki.js 3 does not move a page through updatePage.
-    assert 'path' not in body['variables']['patch']
+    # The page was found by this path; a move is PUT .../pages/{id}/path.
+    assert 'path' not in body
+    assert body['reasonForChange'] == 'MediaWiki migration'
+    assert result.succeeded
+    assert result.page_id == page_id
 
 
 @responses.activate
-def test_v3_duplicate_path_is_recognised_from_the_message():
-    responses.post(V3_URL, json={'data': {'createPage': {
-        'operation': {'succeeded': False, 'slug': 'Error',
-                      'message': 'ERR_PAGE_DUPLICATE_PATH'},
-        'page': None,
-    }}})
+def test_v3_create_page_reports_a_duplicate_path_rather_than_raising():
+    responses.post(PAGES_URL, status=409, json={
+        'ok': False, 'statusCode': 409, 'error': 'Conflict',
+        'message': 'A page already exists at the same path.',
+    })
 
     result = WikiJsClientV3(BASE, 'key', site_id=SITE_ID).create_page(
-        content='x', description='d', path='foo', title='Foo'
+        content='c', description='d', path='foo', title='Foo',
     )
 
-    assert not result.succeeded and result.is_duplicate
+    assert not result.succeeded
+    assert result.is_duplicate
 
 
 @responses.activate
-def test_v3_get_page_by_path_prefixes_the_locale():
-    responses.post(V3_URL, json={'data': {'pageByPath': {
-        'id': 'uuid', 'path': 'foo', 'title': 'Foo', 'content': 'x',
-    }}})
+def test_v3_page_index_is_keyed_by_lowercase_path_and_filtered_by_locale():
+    responses.get(PAGES_URL, json=[
+        {'id': 'a', 'path': 'Foo/Bar', 'title': 'Foo', 'locale': 'it'},
+        {'id': 'b', 'path': 'other', 'title': 'Other', 'locale': 'en'},
+    ])
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
-    page = client.get_page_by_path('foo')
+    index = client.build_page_index()
 
-    assert last_request_body()['variables']['path'] == 'it/foo'
-    assert page['id'] == 'uuid'
+    assert set(index) == {'foo/bar'}
+    assert index['foo/bar']['id'] == 'a'
 
 
 @responses.activate
-def test_v3_upload_uses_the_graphql_multipart_specification():
-    responses.post(V3_URL, json={'data': {'uploadAssets': {
-        'operation': {'succeeded': True, 'slug': 'ok', 'message': 'uploaded'},
-    }}})
+def test_v3_get_page_by_path_resolves_through_one_listing():
+    responses.get(PAGES_URL, json=[
+        {'id': 'a', 'path': 'foo', 'title': 'Foo', 'locale': 'it'},
+    ])
 
     client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
-    result = client.upload_asset(__file__, folder='mediawiki')
+
+    assert client.get_page_by_path('/foo/')['id'] == 'a'
+    assert client.get_page_by_path('missing') is None
+    # Cached: a lookup per page would be one request per page.
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_v3_page_listing_strips_a_leading_locale_segment():
+    responses.get(PAGES_URL, json=[
+        {'id': 'a', 'path': 'it/foo', 'title': 'Foo', 'locale': 'it'},
+    ])
+
+    client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
+
+    assert client.get_page_by_path('foo')['id'] == 'a'
+
+
+@responses.activate
+def test_v3_upload_sends_the_raw_file_as_the_body(tmp_path):
+    responses.post(ASSETS_URL, json={
+        'ok': True, 'message': 'Asset uploaded successfully.',
+        'asset': {
+            'id': 'bbbbbbbb-0000-0000-0000-000000000000',
+            'fileName': 'logo.png', 'folderPath': 'mediawiki',
+        },
+    })
+    source = tmp_path / 'logo.png'
+    source.write_bytes(b'\x89PNG\r\n\x1a\nbytes')
+
+    client = WikiJsClientV3(BASE, 'key', site_id=SITE_ID, locale='it')
+    result = client.upload_asset(str(source), folder='mediawiki')
 
     request = responses.calls[-1].request
-    assert request.headers['Content-Type'].startswith('multipart/form-data')
-    assert b'name="operations"' in request.body
-    assert b'variables.files.0' in request.body          # the map entry
-    assert b'name="0"' in request.body                   # the file part
+    # The body is the file itself, not a multipart form.
+    assert request.body.read() if hasattr(request.body, 'read') else request.body
+    assert request.headers['Content-Type'] == 'image/png'
+    assert 'fileName=logo.png' in request.url
+    assert 'folderPath=mediawiki' in request.url
     assert result.succeeded
-    assert result.path == '/it/mediawiki/test_wikijs_client.py'
+    assert result.path == '/_files/mediawiki/logo.png'
 
 
 @responses.activate
-def test_v3_asset_urls_include_the_locale():
+def test_v3_upload_links_to_the_name_the_server_stored(tmp_path):
+    # Wiki.js sanitises the name, and an upload conflict may rename the file.
+    responses.post(ASSETS_URL, json={
+        'ok': True,
+        'asset': {'id': 'x', 'fileName': 'logo-1.png', 'folderPath': 'mediawiki'},
+    })
+    source = tmp_path / 'Logo Grande.PNG'
+    source.write_bytes(b'bytes')
+
+    result = WikiJsClientV3(BASE, 'key', site_id=SITE_ID).upload_asset(
+        str(source), folder='mediawiki',
+    )
+
+    assert result.path == '/_files/mediawiki/logo-1.png'
+
+
+@responses.activate
+def test_v3_upload_with_an_api_key_explains_that_a_token_is_needed(tmp_path):
+    responses.post(ASSETS_URL, status=401, json=NEEDS_TOKEN)
+    source = tmp_path / 'logo.png'
+    source.write_bytes(b'bytes')
+
+    with pytest.raises(WikiJsAuthError) as excinfo:
+        WikiJsClientV3(BASE, 'key', site_id=SITE_ID).upload_asset(str(source))
+
+    message = str(excinfo.value)
+    assert 'PERSONAL ACCESS TOKEN' in message
+    assert 'assets:write' in message
+
+
+@responses.activate
+def test_v3_create_page_with_an_api_key_explains_that_a_token_is_needed():
+    responses.post(PAGES_URL, status=401, json=NEEDS_TOKEN)
+
+    with pytest.raises(WikiJsAuthError) as excinfo:
+        WikiJsClientV3(BASE, 'key', site_id=SITE_ID).create_page(
+            content='c', description='d', path='foo', title='Foo',
+        )
+
+    message = str(excinfo.value)
+    assert 'PERSONAL ACCESS TOKEN' in message
+    assert 'pages:write' in message
+
+
+@responses.activate
+def test_v3_rest_404_says_the_server_is_not_a_v3_server():
+    responses.get(SITES_URL, status=404, json={'statusCode': 404, 'error': 'Not Found'})
+
+    with pytest.raises(WikiJsError) as excinfo:
+        WikiJsClientV3(BASE, 'key').connect()
+
+    assert 'WIKIJS_API_VERSION=2' in str(excinfo.value)
+
+
+def test_v3_asset_urls_are_served_below_files():
     client = WikiJsClientV3(BASE, 'key', locale='it')
-    assert client.asset_url('Foo Bar.PNG', 'mediawiki') == '/it/mediawiki/foo_bar.png'
+
+    assert client.asset_url('logo.png', 'mediawiki') == '/_files/mediawiki/logo.png'
+    assert client.asset_url('logo.png') == '/_files/logo.png'
 
 
 def test_v2_asset_urls_have_no_locale_segment():
@@ -361,14 +494,27 @@ def test_factory_pins_the_version_without_probing():
 
 @responses.activate
 def test_factory_autodetects_and_connects_v3():
-    responses.post(V3_URL, json={'data': {'sites': [
-        {'id': SITE_ID, 'hostname': 'wiki.example.com', 'title': 'Main', 'isEnabled': True},
-    ]}})
+    responses.get(SITES_URL, json=[site()])
 
     client = create_wikijs_client(BASE, 'key', api_version='auto')
 
     assert isinstance(client, WikiJsClientV3)
     assert client.site_id == SITE_ID
+
+
+@responses.activate
+def test_factory_selects_the_site_by_id():
+    responses.get(SITES_URL, json=[
+        site(id='99999999-2222-3333-4444-555555555555', hostname='wifi.example.com'),
+        site(),
+    ])
+
+    client = create_wikijs_client(
+        BASE, 'key', api_version='3',
+        site_id='99999999-2222-3333-4444-555555555555',
+    )
+
+    assert client.site_id == '99999999-2222-3333-4444-555555555555'
 
 
 def test_factory_rejects_an_unknown_version():

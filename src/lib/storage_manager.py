@@ -82,6 +82,7 @@ class StorageManager:
         page: WikiPage,
         namespace: Optional[str] = None,
         metadata: Optional[Dict] = None,
+        file_path: Optional[Union[str, Path]] = None,
     ) -> str:
         """Write a page to disk, with YAML front matter.
 
@@ -89,11 +90,20 @@ class StorageManager:
             page: Page to write
             namespace: Namespace directory (defaults to ``page.namespace``)
             metadata: Front matter. Built from the page when omitted.
+            file_path: Where to write it, relative to the export directory.
+                Derived from the title when omitted; an explicit value is how
+                the caller avoids two titles claiming one file.
 
         Returns:
             The file path, relative to the export directory.
         """
-        file_path = self.page_path(page, namespace)
+        if file_path is None:
+            file_path = self.page_path(page, namespace)
+        else:
+            file_path = Path(file_path)
+            if not file_path.is_absolute():
+                file_path = self.base_dir / file_path
+            file_path.parent.mkdir(parents=True, exist_ok=True)
 
         if metadata is None:
             metadata = {
