@@ -458,6 +458,9 @@ def import_images(
 
     uploaded = skipped = failed = 0
 
+    # Extensions Wiki.js reserves for pages, collected for one clear hint.
+    page_extension_clashes: set = set()
+
     for index, image_file in enumerate(sorted(image_files), start=1):
         record = by_filename.get(image_file.name)
 
@@ -497,8 +500,22 @@ def import_images(
             logger.warning(f"Upload rejected for '{image_file.name}': {result.message}")
             error_logger.log_image_error(str(image_file), 'upload_failed', result.message)
             failed += 1
+            if 'page extension' in (result.message or ''):
+                page_extension_clashes.add(image_file.suffix.lstrip('.').lower())
 
     logger.info(f"Images: {uploaded} uploaded, {skipped} skipped, {failed} failed")
+
+    if page_extension_clashes:
+        extensions = ', '.join(sorted(page_extension_clashes))
+        logger.warning(
+            f"Wiki.js reserves {extensions} for pages on this site, so files with "
+            f"those extensions cannot be attachments. Remove them from the site's "
+            f"page extensions (Administration -> the site -> Page Extensions) and "
+            f"re-run with --images-only, or leave those files out. The tool cannot "
+            f"change this itself: a personal access token is refused on every "
+            f"administrative route, whatever its scopes."
+        )
+
     return uploaded, skipped, failed
 
 
