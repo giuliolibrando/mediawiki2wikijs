@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI/CD pipeline setup
 - Docker container support
 
+## [0.11.2] - 2026-12-02
+
+### Fixed
+
+#### A page that is empty in MediaWiki counted as a failed import
+Wiki.js refuses to store an empty page, answering `POST /pages` with HTTP 400
+and "A page cannot be empty", so a MediaWiki page with no content at all - and
+a wiki does collect a few - was reported as a failed import on every run. Such
+a page is now recognised before the request and reported separately, as
+`Pages empty: N (empty in MediaWiki)`, because there is nothing to push and
+nothing is lost. An existing page is left alone rather than emptied.
+
 ## [0.11.1] - 2026-12-02
 
 ### Fixed

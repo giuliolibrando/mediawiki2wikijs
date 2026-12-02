@@ -10,6 +10,7 @@ from src.lib.frontmatter import dumps as frontmatter_dumps, loads as frontmatter
 from src.lib.manifest import ExportManifest, ImageRecord, content_hash
 from src.lib.storage_manager import StorageManager
 from src.lib.transform_runner import bootstrap_manifest, transform_export
+from src.models import WikiPage
 
 pandoc = pytest.importorskip('pypandoc')
 
@@ -312,3 +313,28 @@ def test_force_reports_markdown_pages_as_skipped(tmp_path):
 
     assert (succeeded, failed, skipped) == (0, 0, 1)
     assert page_file.read_text(encoding='utf-8') == original
+
+
+def test_a_page_that_is_empty_in_mediawiki_is_not_a_failed_import():
+    """Wiki.js refuses an empty page, and there is nothing to import anyway."""
+    import logging
+    from import_wikijs import import_page
+
+    class RefusingClient:
+        def create_page(self, **kwargs):
+            raise AssertionError('should not have tried to create an empty page')
+
+        def update_page(self, **kwargs):
+            raise AssertionError('should not have emptied an existing page')
+
+    page = WikiPage(id='1', title='Visualizza Insegnamenti', namespace='Main',
+                    content='   \n\n', path='visualizza-insegnamenti')
+
+    for existing in (None, {'id': '7'}):
+        success, status, page_id = import_page(
+            client=RefusingClient(), page=page, existing=existing, force=True,
+            skip_existing=False, dry_run=False, record=None, locale='en',
+            editor='markdown', logger=logging.getLogger('test'),
+        )
+        assert (success, status) == (True, 'empty')
+        assert page_id == (None if existing is None else '7')

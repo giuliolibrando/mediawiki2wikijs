@@ -328,10 +328,19 @@ def import_page(
 
     Returns:
         Tuple of (success, status, wikijs page id). Status is one of
-        'created', 'updated', 'skipped', 'unchanged', 'dry-run', 'failed'.
+        'created', 'updated', 'skipped', 'unchanged', 'empty', 'dry-run' or
+        'failed'.
     """
     description = f"Migrated from MediaWiki: {page.title}"
     new_hash = content_hash(page.content)
+
+    # Wiki.js answers "A page cannot be empty" with HTTP 400, so a page that
+    # is empty in MediaWiki - and some are - can never be imported. There is
+    # nothing to push and nothing lost, so it is not a failure; pushing it
+    # over an existing page would only empty that one.
+    if not (page.content or '').strip():
+        logger.info(f"Empty in MediaWiki, skipping: {page.title} (/{page.path})")
+        return True, 'empty', str(existing.get('id')) if existing else None
 
     try:
         if existing:
@@ -739,6 +748,7 @@ def main():
     renders_queued = 0
 
     pages_created = pages_updated = pages_skipped = pages_unchanged = pages_failed = 0
+    pages_empty = 0
     report = MigrationReport(
         operation='import',
         start_time=datetime.now(),
@@ -855,6 +865,8 @@ def main():
                         pages_unchanged += 1
                     elif status == 'skipped':
                         pages_skipped += 1
+                    elif status == 'empty':
+                        pages_empty += 1
 
                     checkpoint.mark_page_processed(page.id)
 
@@ -918,7 +930,7 @@ def main():
             sys.exit(130)
 
     report.pages_succeeded = pages_created + pages_updated
-    report.pages_skipped = pages_skipped + pages_unchanged
+    report.pages_skipped = pages_skipped + pages_unchanged + pages_empty
     report.pages_failed = pages_failed
     report.images_total = images_uploaded + images_skipped + images_failed
     report.images_succeeded = images_uploaded
@@ -937,6 +949,8 @@ def main():
     logger.info(f"Pages created:    {pages_created}")
     logger.info(f"Pages updated:    {pages_updated}")
     logger.info(f"Pages unchanged:  {pages_unchanged}")
+    if pages_empty:
+        logger.info(f"Pages empty:      {pages_empty} (empty in MediaWiki)")
     logger.info(f"Pages skipped:    {pages_skipped}")
     logger.info(f"Pages failed:     {pages_failed}")
     if renders_queued:
